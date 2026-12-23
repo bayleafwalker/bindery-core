@@ -45,6 +45,9 @@ jobs:
       - name: Go test
         run: go test -v ./...
 
+      - name: External-runtime synthetic acceptance
+        run: make external-runtime-acceptance
+
       - name: Verify CRD manifests match API types
         run: make verify-crds
 

@@ -61,6 +61,16 @@ func main() {
 		// never be recovered, leaving that client permanently unable to reach
 		// the relay its own placement names.
 		service.SetRelayAdmitter(native.admitter())
+		// This relay starts with an empty allocation table. Sessions restored
+		// with admitted clients can no longer be carried, so say so.
+		lost, err := service.FailSessionsWithLostRelay(config.Provider)
+		if err != nil {
+			logger.Error("sessions that lost their relay could not be failed", "error", err)
+			os.Exit(2)
+		}
+		for _, sessionID := range lost {
+			logger.Warn("session failed: relay allocation did not survive restart", "session_id", sessionID)
+		}
 		go native.serve(connection, envInt("BINDERY_RELAY_DATAGRAM_LIMIT", relayv1.DefaultDatagramLimit))
 		logger.Info("native relay listening", "addr", bind.String(), "advertised_endpoint", config.Endpoint)
 	}

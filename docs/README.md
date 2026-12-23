@@ -43,6 +43,9 @@ Start here:
   [`assessments/2026-08-25-ra2-vertical-slice.md`](assessments/2026-08-25-ra2-vertical-slice.md)
 - What survived a runtime nobody here controls, and what leaked:
   [`assessments/2026-08-26-erh-007-third-party-runtime.md`](assessments/2026-08-26-erh-007-third-party-runtime.md)
+- Draft, synthetic-evidence-only look at observers, relay providers and
+  placement, listing what is not proven:
+  [`assessments/2026-12-23-erm-w4-w5-draft-assessment.md`](assessments/2026-12-23-erm-w4-w5-draft-assessment.md)
 - Remaining tracked work: [`roadmap/post-ra2-hardening.yaml`](roadmap/post-ra2-hardening.yaml)
 - Promoted wire contract: [`../contracts/externalruntime/v1/README.md`](../contracts/externalruntime/v1/README.md)
 - Adapter provenance notes: [`compatibility-findings.md`](compatibility-findings.md)
