@@ -3,6 +3,7 @@ package externalruntime
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *testing.T) {
@@ -42,5 +43,49 @@ func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *tes
 	}
 	if again, err := service.FailSessionsWithLostRelay(provider); err != nil || len(again) != 0 {
 		t.Fatalf("second sweep: failed=%v err=%v", again, err)
+	}
+}
+
+func TestFailSessionsWithLostRelayNamesTheRelayAfterALongOutage(t *testing.T) {
+	service := NewServiceWithPlacementAllocator(func(PlacementIntent) (PublicPlacement, error) {
+		return *fixtureRelayPlacement(), nil
+	})
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	service.clock = func() time.Time { return now }
+	host := mustIdentity(t, service, "relay-outage-host")
+	created, err := service.CreateSession(host.AccountToken, "outage", testSessionRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lapsed, err := service.CreateSession(host.AccountToken, "lapsed", testSessionRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	join, id := created.SessionJoinCredential, created.PublicSession.SessionID
+	a := mustEnroll(t, service, host.AccountToken, join, id, "client-a", ClientPlayer)
+	b := mustEnroll(t, service, mustIdentity(t, service, "relay-outage-guest").AccountToken, join, id, "client-b", ClientPlayer)
+	reportReady(t, service, a, "ready-a")
+	reportReady(t, service, b, "ready-b")
+	mustReport(t, service, a, "start-a", "started")
+	mustEnroll(t, service, host.AccountToken, lapsed.SessionJoinCredential, lapsed.PublicSession.SessionID, "client-c", ClientPlayer)
+
+	now = lapsed.ExpiresAt.Add(time.Hour)
+	failed, err := service.FailSessionsWithLostRelay(fixtureRelayPlacement().RelayProviderID)
+	if err != nil || !slices.Equal(failed, []string{id}) {
+		t.Fatalf("failed = %v, err = %v", failed, err)
+	}
+	session, err := service.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := session.Transitions[len(session.Transitions)-1]; last.Reason != "relay-state-lost" {
+		t.Fatalf("reason = %s", last.Reason)
+	}
+	other, err := service.GetSession(lapsed.PublicSession.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.Phase != SessionExpired {
+		t.Fatalf("lapsed admission phase = %s, want expired", other.Phase)
 	}
 }

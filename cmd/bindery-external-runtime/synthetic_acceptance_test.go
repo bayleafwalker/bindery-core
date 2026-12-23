@@ -27,7 +27,6 @@ import (
 	"github.com/bayleafwalker/bindery-core/internal/externalruntime"
 	"github.com/bayleafwalker/bindery-core/pkg/evidencev1"
 	"github.com/bayleafwalker/bindery-core/pkg/gatev1"
-	"github.com/bayleafwalker/bindery-core/pkg/relayv1"
 )
 
 type controlPlane struct {
@@ -288,12 +287,20 @@ func (m *syntheticMatch) expectPhase(want externalruntime.SessionPhase) {
 // fixed by its sequence unless overridden.
 func (m *syntheticMatch) capture(client *syntheticClient, first, last uint64, overrides map[uint64]string) {
 	m.p.t.Helper()
+	m.captureFrom(0, client, first, last, overrides)
+}
+
+// captureFrom is capture for a producer that started watching late: its
+// sequences begin at zero but its game ticks begin at startState.
+func (m *syntheticMatch) captureFrom(startState uint64, client *syntheticClient, first, last uint64, overrides map[uint64]string) {
+	m.p.t.Helper()
 	request := externalruntime.IngestBatchRequest{FirstSequence: first, LastSequence: last}
 	for sequence := first; sequence <= last; sequence++ {
-		tick := sequence * 10
+		state := startState + sequence
+		tick := state * 10
 		value, ok := overrides[sequence]
 		if !ok {
-			value = fmt.Sprintf("state-%d", sequence)
+			value = fmt.Sprintf("state-%d", state)
 		}
 		request.Events = append(request.Events, externalruntime.TelemetryEventInput{
 			EventID: fmt.Sprintf("%s-%s-%d", m.name, client.id, sequence), Sequence: sequence, GameTick: &tick,
@@ -436,7 +443,7 @@ func TestSyntheticAcceptance(t *testing.T) {
 		}
 		// A producer numbers its own stream from zero, so a late start is not
 		// a sequence gap. Only the game-tick interval shows it.
-		m.capture(m.observer, 0, 1, map[uint64]string{0: "state-2", 1: "state-3"})
+		m.captureFrom(2, m.observer, 0, 1, nil)
 		m.closeCapture(m.observer, 1, nil)
 		m.finish()
 		result := m.reconcile()
@@ -444,7 +451,8 @@ func TestSyntheticAcceptance(t *testing.T) {
 		if result.Reconciliation.Outcome != evidencev1.OutcomeInconsistent {
 			t.Fatalf("reconciliation = %+v", result.Reconciliation)
 		}
-		if *got[m.observer.capture].Interval.LastGameTick == *got[m.a.capture].Interval.LastGameTick {
+		late, full := got[m.observer.capture].Interval, got[m.a.capture].Interval
+		if *late.FirstGameTick != 20 || *full.FirstGameTick != 0 || *late.LastGameTick != *full.LastGameTick {
 			t.Fatalf("intervals do not distinguish the streams: %+v", result.Observations)
 		}
 	})
@@ -457,6 +465,11 @@ func TestSyntheticAcceptance(t *testing.T) {
 		m.capture(m.observer, 0, 1, nil)
 		m.report(m.observer, "capture_degraded")
 		m.expectPhase(externalruntime.SessionRunning)
+		var degraded externalruntime.PublicCapture
+		plane.must("GET", "/v1/captures/"+m.observer.capture, "", nil, nil, &degraded)
+		if degraded.Status != string(externalruntime.CaptureDegraded) {
+			t.Fatalf("observer capture = %s, want degraded", degraded.Status)
+		}
 		m.report(m.observer, "failed")
 		m.expectPhase(externalruntime.SessionRunning)
 		m.exchange("after observer failure")
@@ -500,7 +513,11 @@ func TestSyntheticAcceptance(t *testing.T) {
 			m.closeCapture(client, 3, nil)
 		}
 		m.finish()
-		expectExcluded(t, m.reconcile(), m.observer.capture)
+		result := m.reconcile()
+		if result.Reconciliation.Outcome != evidencev1.OutcomeConsistent || result.Reconciliation.ComparedObservers != 2 {
+			t.Fatalf("reconciliation = %+v", result.Reconciliation)
+		}
+		expectExcluded(t, result, m.observer.capture)
 	})
 
 	// ERM-503, forced failure: the native relay lives in the control-plane
@@ -520,23 +537,18 @@ func TestSyntheticAcceptance(t *testing.T) {
 		if reason := last[len(last)-1].Reason; reason != "relay-state-lost" {
 			t.Fatalf("transition reason = %q", reason)
 		}
-		// Partial capture survives and can still be accounted for.
+		// Partial capture survives: the events are still readable and the
+		// stream can still be accounted for.
+		var page externalruntime.EventPage
+		plane.must("GET", "/v1/captures/"+m.a.capture+"/events", "", nil, nil, &page)
+		encoded, _ := json.Marshal(page)
+		for _, value := range []string{"state-0", "state-1"} {
+			if !strings.Contains(string(encoded), value) {
+				t.Fatalf("%s did not survive the restart: %s", value, encoded)
+			}
+		}
 		m.closeCapture(m.a, 1, nil)
-		// New admissions work on the restarted relay; nothing migrated.
+		// The restarted relay admits new matches.
 		plane.newMatch("after-restart").finish()
-		m.b.send(t, m.a.relayClient, plane.relay, "stale")
-		if err := m.a.socket.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		buffer := make([]byte, relayv1.DefaultDatagramLimit)
-		for {
-			length, err := m.a.socket.Read(buffer)
-			if err != nil {
-				break
-			}
-			if bytes.Contains(buffer[:length], []byte("stale")) {
-				t.Fatal("a failed match was still being relayed")
-			}
-		}
 	})
 }

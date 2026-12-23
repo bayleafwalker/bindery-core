@@ -11,13 +11,15 @@ import "sort"
 //
 // A session nobody has enrolled in is left alone: its allocation is created on
 // first admission, so it has lost nothing.
+//
+// Call it before anything converges leases. After an outage longer than the
+// client lease, convergence would otherwise fail a running session first and
+// record the players, not the relay, as the cause. An admission window that
+// lapsed is left to convergence: that session expired.
 func (s *Service) FailSessionsWithLostRelay(relayProviderID string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	if err := s.convergeAndPersistLocked(now); err != nil {
-		return nil, err
-	}
 	before := s.snapshotLocked()
 	var failed []string
 	for id, session := range s.sessions {
@@ -27,14 +29,17 @@ func (s *Service) FailSessionsWithLostRelay(relayProviderID string) ([]string, e
 		if session.Phase != SessionAdmitting && session.Phase != SessionReady && session.Phase != SessionRunning {
 			continue
 		}
+		if session.Phase != SessionRunning && session.expiresAt.Before(now) {
+			continue
+		}
 		transitionSession(session, SessionFailed, "relay-allocator", "relay-state-lost", now)
 		s.syncExecutionLocked(session, now)
 		failed = append(failed, id)
 	}
-	if len(failed) == 0 {
+	sort.Strings(failed)
+	if !s.convergeLocked(now) && len(failed) == 0 {
 		return nil, nil
 	}
-	sort.Strings(failed)
 	if err := s.commitLocked(before); err != nil {
 		return nil, err
 	}

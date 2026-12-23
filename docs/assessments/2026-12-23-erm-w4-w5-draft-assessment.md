@@ -11,7 +11,7 @@ machine over loopback.
 | Evidence | How to repeat | Real parts | Simulated parts |
 | --- | --- | --- | --- |
 | Observer loss and stream comparison | `make external-runtime-acceptance` | built control plane, in-process native relay, HTTP, UDP, two-minute lease expiry, process kill | players, observer, events |
-| Provider comparison | `deploy/provider-comparison/run.sh` in `bindery-ra2-adapter` | adapter control-plane and relay clients, control plane, pinned CnCNet tunnel image | players; CnCNet V2 datagrams are framed by the test, not by the game spawner |
+| Provider comparison | `deploy/provider-comparison/run.sh` in `bindery-ra2-adapter` (PR #49) | adapter control-plane and relay clients, control plane, pinned CnCNet tunnel image | players; CnCNet V2 datagrams are framed by the test, not by the game spawner |
 | Placement replay | `go test ./internal/relay` | `ChoosePlacement` | regions, probes, capacity |
 
 ## Findings
@@ -57,10 +57,10 @@ machine over loopback.
   trigger and no second-region capacity. "New admissions move to new capacity"
   cannot be tested on the served system.
 - A placement decision records candidate inputs and policy version, but not the
-  request or why a candidate was excluded. It is reproducible only with the
-  request kept alongside it, which
+  request or why a candidate was excluded, so it is reproducible only with the
+  request kept alongside it.
   `docs/research/external-runtime-multiplayer/08-deployment-scaling-and-recovery.md`
-  does not allow for.
+  asks for exclusions to be recorded; `Decision` does not.
 
 ## Not proven
 
