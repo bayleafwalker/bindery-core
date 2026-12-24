@@ -3,14 +3,15 @@ package externalruntime
 import "sort"
 
 // FailSessionsWithLostRelay ends every live session placed on relayProviderID
-// that has already admitted clients. It is for a relay whose allocation table
+// that is running or still holds a player's place. It is for a relay whose allocation table
 // did not survive: a restarted in-process relay knows none of the transport
 // keys (only their verifiers are persisted), so it drops every datagram while
 // HTTP heartbeats would keep the match looking healthy. The match is not
 // migrated; it fails, and whatever was captured is retained.
 //
-// A session nobody has enrolled in is left alone: its allocation is created on
-// first admission, so it has lost nothing.
+// A session that is not yet running and has no player in it (nobody enrolled,
+// only observers, or every player gone) is left alone: a player can still join,
+// and losing an observer must not fail a match that has not started.
 //
 // Call it before anything converges leases. After an outage longer than the
 // client lease, convergence would otherwise fail a running session first and
@@ -32,6 +33,9 @@ func (s *Service) FailSessionsWithLostRelay(relayProviderID string) ([]string, e
 		if session.Phase != SessionRunning && session.expiresAt.Before(now) {
 			continue
 		}
+		if session.Phase != SessionRunning && !holdsPlayer(session) {
+			continue
+		}
 		transitionSession(session, SessionFailed, "relay-allocator", "relay-state-lost", now)
 		s.syncExecutionLocked(session, now)
 		failed = append(failed, id)
@@ -44,4 +48,18 @@ func (s *Service) FailSessionsWithLostRelay(relayProviderID string) ([]string, e
 		return nil, err
 	}
 	return failed, nil
+}
+
+// holdsPlayer reports whether any player is still enrolled and has not left.
+func holdsPlayer(session *sessionRecord) bool {
+	for _, enrollment := range session.enrollments {
+		if enrollment.ClientClass != ClientPlayer {
+			continue
+		}
+		switch enrollment.Phase {
+		case EnrollmentRegistered, EnrollmentReady, EnrollmentActive:
+			return true
+		}
+	}
+	return false
 }

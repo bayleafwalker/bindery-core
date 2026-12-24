@@ -20,6 +20,11 @@ func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *tes
 		return created
 	}
 	empty, admitted := newSession("empty"), newSession("admitted")
+	watched, left := newSession("watched"), newSession("left")
+	mustEnroll(t, service, host.AccountToken, watched.SessionJoinCredential, watched.PublicSession.SessionID, "client-o", ClientObserver)
+	gone := mustEnroll(t, service, host.AccountToken, left.SessionJoinCredential, left.PublicSession.SessionID, "client-x", ClientPlayer)
+	reportReady(t, service, gone, "ready-x")
+	mustReport(t, service, gone, "exit-x", "exited")
 	mustEnroll(t, service, host.AccountToken, admitted.SessionJoinCredential, admitted.PublicSession.SessionID, "client-a", ClientPlayer)
 
 	if failed, err := service.FailSessionsWithLostRelay("another-provider"); err != nil || len(failed) != 0 {
@@ -32,7 +37,12 @@ func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *tes
 	if !slices.Equal(failed, []string{admitted.PublicSession.SessionID}) {
 		t.Fatalf("failed = %v", failed)
 	}
-	for id, want := range map[string]SessionPhase{admitted.PublicSession.SessionID: SessionFailed, empty.PublicSession.SessionID: SessionCreated} {
+	for id, want := range map[string]SessionPhase{
+		admitted.PublicSession.SessionID: SessionFailed,
+		empty.PublicSession.SessionID:    SessionCreated,
+		watched.PublicSession.SessionID:  SessionAdmitting,
+		left.PublicSession.SessionID:     SessionAdmitting,
+	} {
 		session, err := service.GetSession(id)
 		if err != nil {
 			t.Fatal(err)
