@@ -39,7 +39,7 @@ machine over loopback.
   never enrolled obtained ids and was carried, including after the match ended.
 - **There is no release seam.** `RelayAdmitter` has no counterpart for session
   end. The native relay keeps forwarding for a finished session until its
-  allocation lease ends (default 24 hours), and `CloseAllocation` has no caller.
+  allocation lease ends (default 24 hours), and the served control plane never calls `CloseAllocation`.
   A draining relay therefore could not reach `Empty` when its matches end.
 - **Coverage and disagreement are not separated by the comparison.** A producer
   numbers its own stream from zero, so an observer that started late passes the
