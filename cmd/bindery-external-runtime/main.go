@@ -36,6 +36,18 @@ func main() {
 		os.Exit(2)
 	}
 
+	// No native allocation survives a restart, whichever provider is
+	// configured now, so sessions restored onto that relay cannot be carried.
+	// This runs before the server accepts anything that would converge leases.
+	lost, err := service.FailSessionsWithLostRelay(binderyNativeProviderID)
+	if err != nil {
+		logger.Error("sessions that lost their relay could not be failed", "error", err)
+		os.Exit(2)
+	}
+	for _, sessionID := range lost {
+		logger.Warn("session failed: relay allocation did not survive restart", "session_id", sessionID)
+	}
+
 	// The native provider is the only one this process can admit clients to.
 	// For cncnet-private the tunnel is operated out of band, so the placement
 	// record names it and nothing here registers against it.

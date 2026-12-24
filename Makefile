@@ -1,6 +1,6 @@
 SHELL := /usr/bin/env bash
 
-.PHONY: help test test-race docker-build test-sample-game test-integration test-e2e envtest controller-gen manifests verify-crds tidy tidy-sample-game fmt vet verify verify-external-runtime lint-charts redaction openttd-acceptance proto kind-demo kind-down run-controller run-controller-with-metrics
+.PHONY: help test test-race docker-build test-sample-game test-integration test-e2e envtest controller-gen manifests verify-crds tidy tidy-sample-game fmt vet verify verify-external-runtime lint-charts redaction openttd-acceptance external-runtime-acceptance proto kind-demo kind-down run-controller run-controller-with-metrics
 
 SAMPLE_GAME_DIR := examples/booklet-bindery-sample
 
@@ -60,6 +60,11 @@ redaction:
 # only thing standing between a public DTO and a leaked credential or endpoint.
 verify-external-runtime: test-race vet lint-charts redaction
 	@echo "External runtime verification passed!"
+
+# Synthetic clients against the built control plane and native relay. Takes a
+# little over the two-minute client lease. Not a game run.
+external-runtime-acceptance:
+	BINDERY_SYNTHETIC_ACCEPTANCE=1 go test -count=1 -v -run '^TestSyntheticAcceptance$$' ./cmd/bindery-external-runtime
 
 # ERH-007's third-party run: a real OpenTTD server, real game clients, and the
 # control plane, all as separate processes. The game is fetched into a user
