@@ -31,12 +31,13 @@ type nativeRelay struct {
 	logger  *slog.Logger
 	lease   time.Duration
 
-	// endpoints maps a client id to the address it was last seen sending
-	// authenticated traffic from. The control plane never learns where a
+	// endpoints maps an allocation to its clients' addresses, each the one the
+	// client was last seen sending authenticated traffic from. The control plane never learns where a
 	// client will be, so the address cannot be configured ahead of time the
 	// way cmd/bindery-udp-relay does; it is learned from the traffic itself.
+	// An allocation has an entry from first admission until release.
 	mu        sync.RWMutex
-	endpoints map[string]*net.UDPAddr
+	endpoints map[string]map[string]*net.UDPAddr
 }
 
 // errUnknownEndpoint marks a drop caused by a recipient that has not yet
@@ -64,7 +65,7 @@ func newNativeRelay(config allocatorConfig, logger *slog.Logger) *nativeRelay {
 		service:   relay.New(relayConfig),
 		logger:    logger,
 		lease:     time.Duration(envInt("BINDERY_RELAY_LEASE_SECONDS", 86400)) * time.Second,
-		endpoints: make(map[string]*net.UDPAddr),
+		endpoints: make(map[string]map[string]*net.UDPAddr),
 	}
 }
 
@@ -88,11 +89,38 @@ func (n *nativeRelay) admitter() externalruntime.RelayAdmitter {
 				"error", err)
 			return err
 		}
+		n.mu.Lock()
+		if n.endpoints[admission.RelayAllocationID] == nil {
+			n.endpoints[admission.RelayAllocationID] = make(map[string]*net.UDPAddr)
+		}
+		n.mu.Unlock()
 		n.logger.Info("relay admitted client",
 			"allocation_id", admission.RelayAllocationID,
 			"client_id", admission.ClientID,
 			"client_class", string(admission.ClientClass),
 			"session_id", admission.SessionID)
+		return nil
+	}
+}
+
+// releaser closes the allocation of a session that is over, so its clients'
+// packets stop being forwarded and a draining relay can become empty. A
+// repeated release finds nothing to close, which is the intended result.
+func (n *nativeRelay) releaser() externalruntime.RelayReleaser {
+	return func(release externalruntime.RelayRelease) error {
+		n.mu.Lock()
+		delete(n.endpoints, release.RelayAllocationID)
+		n.mu.Unlock()
+		err := n.service.CloseAllocation(release.RelayAllocationID, release.ReleasedAt)
+		if errors.Is(err, relay.ErrAllocationNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		n.logger.Info("relay released allocation",
+			"allocation_id", release.RelayAllocationID,
+			"session_id", release.SessionID)
 		return nil
 	}
 }
@@ -120,7 +148,7 @@ func (n *nativeRelay) serve(connection *net.UDPConn, limit int) {
 			continue
 		}
 		err := n.service.Forward(datagram, header.SenderID, time.Now().UTC(), func(recipientID string, output []byte) error {
-			endpoint, ok := n.endpointFor(recipientID)
+			endpoint, ok := n.endpointFor(header.AllocationID, recipientID)
 			if !ok {
 				return deliveryError{err: errUnknownEndpoint}
 			}
@@ -134,25 +162,29 @@ func (n *nativeRelay) serve(connection *net.UDPConn, limit int) {
 		// the sender's key verified. Every other error is pre-authentication.
 		var delivery deliveryError
 		if err == nil || errors.As(err, &delivery) {
-			n.learn(header.SenderID, source)
+			n.learn(header.AllocationID, header.SenderID, source)
 		}
 	}
 }
 
-func (n *nativeRelay) endpointFor(clientID string) (*net.UDPAddr, bool) {
+func (n *nativeRelay) endpointFor(allocationID, clientID string) (*net.UDPAddr, bool) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	endpoint, ok := n.endpoints[clientID]
+	endpoint, ok := n.endpoints[allocationID][clientID]
 	return endpoint, ok
 }
 
-func (n *nativeRelay) learn(clientID string, source *net.UDPAddr) {
+func (n *nativeRelay) learn(allocationID, clientID string, source *net.UDPAddr) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if existing, ok := n.endpoints[clientID]; ok && existing.String() == source.String() {
+	clients, ok := n.endpoints[allocationID]
+	if !ok {
+		return // released while this packet was being forwarded
+	}
+	if existing, ok := clients[clientID]; ok && existing.String() == source.String() {
 		return
 	}
-	n.endpoints[clientID] = source
+	clients[clientID] = source
 	n.logger.Info("relay learned client endpoint", "client_id", clientID, "endpoint", source.String())
 }
 

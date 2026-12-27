@@ -50,6 +50,7 @@ Start here:
 - Promoted wire contract: [`../contracts/externalruntime/v1/README.md`](../contracts/externalruntime/v1/README.md)
 - Adapter provenance notes: [`compatibility-findings.md`](compatibility-findings.md)
 - Operator gate resolutions: [`decisions/operator-gates.md`](decisions/operator-gates.md)
+- Relay release, placement record and relay fleet: [`decisions/relay-fleet.md`](decisions/relay-fleet.md)
 - What the RA2 broadcast channel needs from core (no contract change):
   [`decisions/ra2-channel.md`](decisions/ra2-channel.md)
 

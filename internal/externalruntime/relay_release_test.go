@@ -1,0 +1,301 @@
+package externalruntime
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"testing"
+	"time"
+)
+
+// releaseRig is a persistent service on a fake clock whose relay is a set of
+// open allocations. The store and the relay can each be told to fail.
+type releaseRig struct {
+	t         *testing.T
+	now       time.Time
+	store     *flakyStore
+	service   *Service
+	open      map[string]bool // allocation id -> held by the relay
+	delivered map[string]int
+	refuse    bool
+	next      int
+}
+
+// flakyStore keeps the encoded snapshot in memory, so a restart restores what
+// was durable and nothing else.
+type flakyStore struct {
+	saved []byte
+	fail  bool
+}
+
+func (s *flakyStore) Load() (serviceSnapshot, error) {
+	if s.saved == nil {
+		return emptyServiceSnapshot(), nil
+	}
+	var snapshot serviceSnapshot
+	err := json.Unmarshal(s.saved, &snapshot)
+	return snapshot, err
+}
+
+func (s *flakyStore) Save(snapshot serviceSnapshot) error {
+	if s.fail {
+		return errors.New("disk is full")
+	}
+	var err error
+	s.saved, err = json.Marshal(snapshot)
+	return err
+}
+
+func newReleaseRig(t *testing.T) *releaseRig {
+	t.Helper()
+	rig := &releaseRig{t: t, now: time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC), store: &flakyStore{}, open: map[string]bool{}, delivered: map[string]int{}}
+	rig.restart()
+	return rig
+}
+
+// restart models a control part that stopped and came back while the relay
+// kept its table.
+func (r *releaseRig) restart() {
+	r.t.Helper()
+	service, err := OpenPersistentService(func(PlacementIntent) (PublicPlacement, error) {
+		r.next++
+		placement := *fixtureRelayPlacement()
+		placement.RelayAllocationID = fmt.Sprintf("0198c2c3-4d5e-7f60-8123-%012x", r.next)
+		r.open[placement.RelayAllocationID] = true
+		return placement, nil
+	}, r.store)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	service.clock = func() time.Time { return r.now }
+	r.service = service
+	service.SetRelayReleaser(func(release RelayRelease) error {
+		if r.refuse {
+			return errors.New("relay did not answer")
+		}
+		delete(r.open, release.RelayAllocationID)
+		r.delivered[release.RelayAllocationID]++
+		return nil
+	})
+}
+
+type releaseMatch struct {
+	id, allocation string
+	a, b           testEnrollmentSecrets
+}
+
+func (r *releaseRig) match(name string, run bool) releaseMatch {
+	r.t.Helper()
+	host := mustIdentity(r.t, r.service, name+"-host")
+	guest := mustIdentity(r.t, r.service, name+"-guest")
+	created, err := r.service.CreateSession(host.AccountToken, name, testSessionRequest())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	m := releaseMatch{id: created.PublicSession.SessionID, allocation: created.PublicSession.Placement.RelayAllocationID}
+	m.a = mustEnroll(r.t, r.service, host.AccountToken, created.SessionJoinCredential, m.id, name+"-a", ClientPlayer)
+	m.b = mustEnroll(r.t, r.service, guest.AccountToken, created.SessionJoinCredential, m.id, name+"-b", ClientPlayer)
+	if run {
+		for i, client := range []testEnrollmentSecrets{m.a, m.b} {
+			reportReady(r.t, r.service, client, fmt.Sprintf("%s-ready-%d", name, i))
+		}
+		mustReport(r.t, r.service, m.a, name+"-start-a", "started")
+		mustReport(r.t, r.service, m.b, name+"-start-b", "started")
+	}
+	return m
+}
+
+func (r *releaseRig) report(client testEnrollmentSecrets, id, kind string) error {
+	_, err := r.service.Report(client.lease, client.id, id, LifecycleReportRequest{ReportID: id, Kind: kind})
+	return err
+}
+
+func (r *releaseRig) expect(m releaseMatch, open bool, deliveries int) {
+	r.t.Helper()
+	if r.open[m.allocation] != open || r.delivered[m.allocation] != deliveries {
+		r.t.Fatalf("allocation open = %v after %d releases, want %v after %d", r.open[m.allocation], r.delivered[m.allocation], open, deliveries)
+	}
+}
+
+func TestEveryWayASessionEndsReleasesItsRelayOnce(t *testing.T) {
+	// Losing the relay takes the bystander on it down too.
+	lapses := map[string]bool{"the relay state is lost": true}
+	for name, end := range map[string]func(*releaseRig, releaseMatch){
+		"all players exit": func(r *releaseRig, m releaseMatch) {
+			mustReport(t, r.service, m.a, "exit-a", "exited")
+			r.expect(m, true, 0) // one player is still in the match
+			mustReport(t, r.service, m.b, "exit-b", "exited")
+		},
+		"a player fails": func(r *releaseRig, m releaseMatch) {
+			mustReport(t, r.service, m.a, "fail-a", "failed")
+		},
+		"all players vanish": func(r *releaseRig, m releaseMatch) {
+			if err := r.service.Converge(r.now.Add(3 * time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the relay state is lost": func(r *releaseRig, m releaseMatch) {
+			if _, err := r.service.FailSessionsWithLostRelay(fixtureRelayPlacement().RelayProviderID); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newReleaseRig(t)
+			m := r.match("ending", true)
+			bystander := r.match("bystander", false)
+			r.expect(m, true, 0)
+			end(r, m)
+			r.expect(m, false, 1)
+			for i := 0; i < 3; i++ {
+				if err := r.service.Converge(r.now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.expect(m, false, 1)
+			if !lapses[name] {
+				r.expect(bystander, true, 0)
+			}
+		})
+	}
+}
+
+func TestAdmissionThatExpiresReleasesItsRelay(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("lapsed", false)
+	if err := r.service.Converge(r.now.Add(16 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	r.expect(m, false, 1)
+}
+
+func TestReleaseIsRetriedUntilTheRelayTakesIt(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("refused", true)
+	r.refuse = true
+	mustReport(t, r.service, m.a, "fail-a", "failed") // the session still ends
+	r.expect(m, true, 0)
+	r.refuse = false
+	if err := r.service.Converge(r.now); err != nil { // nothing else to converge
+		t.Fatal(err)
+	}
+	r.expect(m, false, 1)
+}
+
+// The control part stops after recording the end and before the relay heard of
+// it, then again after the relay did.
+func TestRestartRepeatsReleasesAndNothingElse(t *testing.T) {
+	r := newReleaseRig(t)
+	ended, running := r.match("ended", true), r.match("running", true)
+	r.refuse = true
+	mustReport(t, r.service, ended.a, "fail-a", "failed")
+	r.refuse = false
+	r.restart()
+	r.expect(ended, false, 1)
+	r.restart()
+	r.expect(ended, false, 2)
+	r.expect(running, true, 0)
+}
+
+// An end that could not be written down has not happened. Releasing for it
+// would cut off a match the control plane still calls running.
+func TestAnEndThatIsNotDurableDoesNotRelease(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("undurable", true)
+	r.store.fail = true
+	if err := r.report(m.a, "fail-a", "failed"); !hasCode(err, "STATE_PERSISTENCE_FAILED") {
+		t.Fatalf("error = %v", err)
+	}
+	r.expect(m, true, 0)
+	r.store.fail = false
+	mustReport(t, r.service, m.a, "fail-a", "failed")
+	r.expect(m, false, 1)
+}
+
+func TestASessionThatWasNotRecordedReleasesItsPlacement(t *testing.T) {
+	r := newReleaseRig(t)
+	host := mustIdentity(t, r.service, "unrecorded-host")
+	r.store.fail = true
+	if _, err := r.service.CreateSession(host.AccountToken, "unrecorded", testSessionRequest()); !hasCode(err, "STATE_PERSISTENCE_FAILED") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(r.open) != 0 {
+		t.Fatalf("allocations left open: %v", r.open)
+	}
+}
+
+// A client that had not reported ready when its session failed can still
+// report. That must not bring back a session whose relay is gone, and a late
+// ready must not take a running session back to ready.
+func TestLateReadyDoesNotMoveASessionBack(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("late", false)
+	reportReady(t, r.service, m.b, "ready-b")
+	if _, err := r.service.FailSessionsWithLostRelay(fixtureRelayPlacement().RelayProviderID); err != nil {
+		t.Fatal(err)
+	}
+	reportReady(t, r.service, m.a, "ready-a")
+	mustReport(t, r.service, m.a, "start-a", "started")
+	session, err := r.service.GetSession(m.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Phase != SessionFailed {
+		t.Fatalf("phase = %s, want failed", session.Phase)
+	}
+}
+
+// Random lifecycles with a store and a relay that fail at any point and a
+// control part that restarts at any point. At every step a live session keeps
+// its allocation; once faults stop, only live sessions hold one.
+func TestReleasePropertiesUnderFaults(t *testing.T) {
+	for seed := int64(1); seed <= 40; seed++ {
+		r := newReleaseRig(t)
+		random := rand.New(rand.NewSource(seed))
+		var matches []releaseMatch
+		check := func(settled bool) {
+			t.Helper()
+			live := map[string]bool{}
+			for _, session := range r.service.sessions {
+				if !session.Phase.terminal() {
+					live[session.Placement.RelayAllocationID] = true
+				}
+			}
+			for allocation := range live {
+				if !r.open[allocation] {
+					t.Fatalf("seed %d: a live session lost its allocation", seed)
+				}
+			}
+			if settled && len(live) != len(r.open) {
+				t.Fatalf("seed %d: %d allocations open for %d live sessions", seed, len(r.open), len(live))
+			}
+		}
+		for step := 0; step < 60; step++ {
+			switch op := random.Intn(10); {
+			case op < 2 && !r.store.fail:
+				matches = append(matches, r.match(fmt.Sprintf("s%d-%d", seed, step), random.Intn(2) == 0))
+			case op < 6 && len(matches) > 0:
+				m := matches[random.Intn(len(matches))]
+				client := []testEnrollmentSecrets{m.a, m.b}[random.Intn(2)]
+				kind := []string{"ready", "started", "exited", "failed"}[random.Intn(4)]
+				_ = r.report(client, fmt.Sprintf("r%d", step), kind)
+			case op == 6:
+				r.now = r.now.Add(time.Duration(random.Intn(90)) * time.Second)
+				_ = r.service.Converge(r.now)
+			case op == 7:
+				r.store.fail = !r.store.fail
+			case op == 8:
+				r.refuse = !r.refuse
+			case op == 9:
+				r.restart()
+			}
+			check(false)
+		}
+		r.store.fail, r.refuse = false, false
+		if err := r.service.Converge(r.now); err != nil {
+			t.Fatal(err)
+		}
+		check(true)
+	}
+}

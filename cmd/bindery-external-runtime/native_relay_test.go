@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bayleafwalker/bindery-core/internal/externalruntime"
+	"github.com/bayleafwalker/bindery-core/internal/relay"
 	"github.com/bayleafwalker/bindery-core/pkg/relayv1"
 )
 
@@ -21,6 +22,7 @@ const (
 // kernel-assigned port so the test never races another process for one.
 type nativeRelayHarness struct {
 	service  *externalruntime.Service
+	native   *nativeRelay
 	endpoint *net.UDPAddr
 }
 
@@ -51,15 +53,17 @@ func startNativeRelayHarness(t *testing.T) nativeRelayHarness {
 
 	service := externalruntime.NewServiceWithPlacementAllocator(newRelayAllocator(config))
 	service.SetRelayAdmitter(native.admitter())
+	service.SetRelayReleaser(native.releaser())
 	go native.serve(connection, relayv1.DefaultDatagramLimit)
 
-	return nativeRelayHarness{service: service, endpoint: connection.LocalAddr().(*net.UDPAddr)}
+	return nativeRelayHarness{service: service, native: native, endpoint: connection.LocalAddr().(*net.UDPAddr)}
 }
 
 // relayClient is one enrolled client holding the transport key the control
 // plane issued it, speaking to the relay over a real socket.
 type relayClient struct {
 	id           string
+	lease        string
 	key          []byte
 	allocationID string
 	socket       *net.UDPConn
@@ -87,7 +91,7 @@ func enrollClient(t *testing.T, harness nativeRelayHarness, accountToken, join, 
 		t.Fatalf("client socket: %v", err)
 	}
 	t.Cleanup(func() { socket.Close() })
-	return &relayClient{id: response.PublicEnrollment.ClientID, key: key, allocationID: allocationID, socket: socket}
+	return &relayClient{id: response.PublicEnrollment.ClientID, lease: response.ClientLeaseToken, key: key, allocationID: allocationID, socket: socket}
 }
 
 func (c *relayClient) send(t *testing.T, to *relayClient, target *net.UDPAddr, payload string) {
@@ -126,6 +130,15 @@ func (c *relayClient) receive(t *testing.T) relayv1.Packet {
 	return packet
 }
 
+func nativeSessionRequest() externalruntime.CreateSessionRequest {
+	return externalruntime.CreateSessionRequest{
+		Compatibility:     externalruntime.Compatibility{GameFamily: "ra2-yr", GameVersion: "1.001", GameHash: testHashA, AdapterID: "bindery.ra2-adapter", AdapterVersion: "0.1.0", ModID: "vanilla-yr", ModHash: testHashA, MapID: "official:sample", MapHash: testHashB},
+		ParticipantPolicy: externalruntime.ParticipantPolicy{RequiredPlayers: 2, MaximumPlayers: 2, MaximumObservers: 1},
+		Placement:         externalruntime.PlacementIntent{AllowedRegions: []string{"eu-north"}, LatencyP95MS: 100},
+		Capture:           externalruntime.CapturePolicy{SemanticEvents: true},
+	}
+}
+
 // TestNativeRelayCarriesASessionCreatedByTheControlPlane is the whole point of
 // the native provider: a session created through the control plane results in
 // Bindery's own relay carrying traffic between the clients that enrolled into
@@ -138,12 +151,7 @@ func TestNativeRelayCarriesASessionCreatedByTheControlPlane(t *testing.T) {
 	if err != nil {
 		t.Fatalf("identity: %v", err)
 	}
-	created, err := harness.service.CreateSession(identity.AccountToken, "native-relay-session", externalruntime.CreateSessionRequest{
-		Compatibility:     externalruntime.Compatibility{GameFamily: "ra2-yr", GameVersion: "1.001", GameHash: testHashA, AdapterID: "bindery.ra2-adapter", AdapterVersion: "0.1.0", ModID: "vanilla-yr", ModHash: testHashA, MapID: "official:sample", MapHash: testHashB},
-		ParticipantPolicy: externalruntime.ParticipantPolicy{RequiredPlayers: 2, MaximumPlayers: 2, MaximumObservers: 1},
-		Placement:         externalruntime.PlacementIntent{AllowedRegions: []string{"eu-north"}, LatencyP95MS: 100},
-		Capture:           externalruntime.CapturePolicy{SemanticEvents: true},
-	})
+	created, err := harness.service.CreateSession(identity.AccountToken, "native-relay-session", nativeSessionRequest())
 	if err != nil {
 		t.Fatalf("session: %v", err)
 	}
@@ -172,5 +180,45 @@ func TestNativeRelayCarriesASessionCreatedByTheControlPlane(t *testing.T) {
 	a.send(t, b, harness.endpoint, "from-a")
 	if got := string(b.receive(t).Payload); got != "from-a" {
 		t.Fatalf("B received %q, want %q", got, "from-a")
+	}
+}
+
+// A finished session's allocation closes, so the relay stops carrying its
+// clients and one that is draining can become empty.
+func TestNativeRelayStopsCarryingAFinishedSession(t *testing.T) {
+	harness := startNativeRelayHarness(t)
+	identity, err := harness.service.CreateIdentity(externalruntime.CreateIdentityRequest{Handle: "release-host"}, "create-release-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := harness.service.CreateSession(identity.AccountToken, "release-session", nativeSessionRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID, allocationID := created.PublicSession.SessionID, created.PublicSession.Placement.RelayAllocationID
+	a := enrollClient(t, harness, identity.AccountToken, created.SessionJoinCredential, sessionID, "client-a", allocationID)
+	b := enrollClient(t, harness, identity.AccountToken, created.SessionJoinCredential, sessionID, "client-b", allocationID)
+	a.send(t, b, harness.endpoint, "priming")
+	b.send(t, a, harness.endpoint, "from-b")
+	a.receive(t)
+
+	if err := harness.native.service.BeginDrain(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := harness.service.Report(a.lease, a.id, "fail-a", externalruntime.LifecycleReportRequest{ReportID: "fail-a", Kind: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if state := harness.native.service.State(); state != relay.Empty {
+		t.Fatalf("draining relay is %s after its last session ended, want Empty", state)
+	}
+	harness.native.mu.RLock()
+	left := len(harness.native.endpoints)
+	harness.native.mu.RUnlock()
+	if left != 0 {
+		t.Fatalf("%d allocations still have learned client addresses", left)
+	}
+	release := externalruntime.RelayRelease{SessionID: sessionID, RelayAllocationID: allocationID, ReleasedAt: time.Now()}
+	if err := harness.native.releaser()(release); err != nil {
+		t.Fatalf("second release = %v, want success", err)
 	}
 }
