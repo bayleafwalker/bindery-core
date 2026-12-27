@@ -56,6 +56,7 @@ type Service struct {
 	clock              func() time.Time
 	placementAllocator PlacementAllocator
 	relayAdmitter      RelayAdmitter
+	relayReleaser      RelayReleaser
 	stateStore         StateStore
 
 	identities   map[string]*identityRecord
@@ -80,6 +81,11 @@ type Service struct {
 	sessionIdempotency    map[string]sessionCreateReplay
 	enrollmentIdempotency map[string]enrollmentCreateReplay
 	evidenceIdempotency   map[string]evidenceCreateReplay
+
+	// Release bookkeeping is deliberately not in the snapshot. Losing it costs
+	// a repeated release, which the seam allows; persisting it could lose one.
+	releaseQueued   map[string]struct{}     // by session id
+	pendingReleases map[string]RelayRelease // by relay allocation id
 }
 
 func NewService() *Service {
@@ -107,6 +113,8 @@ func NewServiceWithPlacementAllocator(allocator PlacementAllocator) *Service {
 		sessionIdempotency:    make(map[string]sessionCreateReplay),
 		enrollmentIdempotency: make(map[string]enrollmentCreateReplay),
 		evidenceIdempotency:   make(map[string]evidenceCreateReplay),
+		releaseQueued:         make(map[string]struct{}),
+		pendingReleases:       make(map[string]RelayRelease),
 	}
 }
 
@@ -225,6 +233,7 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 	}
 	join, joinVerifier, err := newCredential()
 	if err != nil {
+		s.abandonPlacementLocked(placement, now)
 		return CreateSessionResponse{}, fmt.Errorf("create join credential: %w", err)
 	}
 	public := PublicSession{
@@ -263,6 +272,7 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 	response := CreateSessionResponse{PublicSession: clonePublicSession(public), SessionJoinCredential: join, ExpiresAt: record.expiresAt}
 	s.sessionIdempotency[replayKey] = sessionCreateReplay{RequestHash: hash, Public: public, ExpiresAt: record.expiresAt}
 	if err := s.commitLocked(before); err != nil {
+		s.abandonPlacementLocked(placement, now)
 		return CreateSessionResponse{}, err
 	}
 	return response, nil
@@ -650,6 +660,7 @@ func (s *Service) Converge(now time.Time) error {
 func (s *Service) convergeAndPersistLocked(now time.Time) error {
 	before := s.snapshotLocked()
 	if !s.convergeLocked(now) {
+		s.releaseRelaysLocked(now) // retries what a relay refused earlier
 		return nil
 	}
 	return s.commitLocked(before)
@@ -986,7 +997,10 @@ func applyReport(session *sessionRecord, enrollment *enrollmentRecord, req Lifec
 			return domainError("INVALID_TRANSITION", "enrollment is not registered")
 		}
 		transitionEnrollment(enrollment, enrollment.Phase, EnrollmentReady, "client-report", reportReason(req, "client-ready"), now)
-		if readyPlayers(session) >= session.ParticipantPolicy.RequiredPlayers {
+		// Only admission can complete. A late ready must not take a running
+		// session back, nor revive one that is over and whose relay
+		// allocation has been released.
+		if session.Phase == SessionAdmitting && readyPlayers(session) >= session.ParticipantPolicy.RequiredPlayers {
 			transitionSession(session, SessionReady, "match-broker", "required-players-ready", now)
 		}
 	case "started":

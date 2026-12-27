@@ -5,10 +5,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/bayleafwalker/bindery-core/internal/externalruntime"
 	"github.com/bayleafwalker/bindery-core/pkg/relayv1"
 )
+
+const convergeInterval = 15 * time.Second
 
 func main() {
 	addr := os.Getenv("BINDERY_EXTERNAL_RUNTIME_ADDR")
@@ -73,9 +76,20 @@ func main() {
 		// never be recovered, leaving that client permanently unable to reach
 		// the relay its own placement names.
 		service.SetRelayAdmitter(native.admitter())
+		service.SetRelayReleaser(native.releaser())
 		go native.serve(connection, envInt("BINDERY_RELAY_DATAGRAM_LIMIT", relayv1.DefaultDatagramLimit))
 		logger.Info("native relay listening", "addr", bind.String(), "advertised_endpoint", config.Endpoint)
 	}
+
+	// Requests converge expired leases as they arrive. A session whose players
+	// all vanished sends none, so without this its allocation would stay open.
+	go func() {
+		for range time.Tick(convergeInterval) {
+			if err := service.Converge(time.Now()); err != nil {
+				logger.Error("lease convergence failed", "error", err)
+			}
+		}
+	}()
 
 	server := &http.Server{Addr: addr, Handler: externalruntime.NewHandler(service)}
 	logger.Info("bindery external-runtime reference service listening",

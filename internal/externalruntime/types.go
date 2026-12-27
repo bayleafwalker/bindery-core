@@ -114,6 +114,26 @@ type RelayAdmission struct {
 // that will reject every packet sent to it.
 type RelayAdmitter func(RelayAdmission) error
 
+// RelayRelease names an allocation the control plane will not use again: its
+// session ended, failed or expired, or was never recorded at all.
+type RelayRelease struct {
+	SessionID         string
+	PlacementID       string
+	RelayAllocationID string
+	ReleasedAt        time.Time
+}
+
+// RelayReleaser is the counterpart of RelayAdmitter. It closes the allocation
+// so the relay stops forwarding for a finished session and a draining relay
+// can become empty.
+//
+// A release is delivered at least once: after the session's end is durable,
+// again if the releaser returned an error, and again after a restart. An
+// allocation the relay does not hold, including one no client was ever admitted to,
+// is therefore a success. It is called with the service locked, so it must
+// return promptly and must not call the service.
+type RelayReleaser func(RelayRelease) error
+
 type CapturePolicy struct {
 	SemanticEvents    bool `json:"semantic_events"`
 	PostMatchDump     bool `json:"post_match_dump"`

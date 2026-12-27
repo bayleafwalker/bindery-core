@@ -6,6 +6,10 @@ ERM-502 and ERM-503, which are open, and no evidence below comes from a game.
 events and datagrams. Latencies are invented numbers. Everything ran on one
 machine over loopback.
 
+Two findings below have changed since: the release seam and the request and
+exclusions in a placement decision now exist
+([`relay-fleet.md`](../decisions/relay-fleet.md)). The text is kept as written.
+
 ## What was run
 
 | Evidence | How to repeat | Real parts | Simulated parts |
