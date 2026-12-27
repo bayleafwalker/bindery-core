@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,29 +32,11 @@ type nativeRelay struct {
 	logger  *slog.Logger
 	lease   time.Duration
 
-	// endpoints maps an allocation to its clients' addresses, each the one the
-	// client was last seen sending authenticated traffic from. The control plane never learns where a
-	// client will be, so the address cannot be configured ahead of time the
-	// way cmd/bindery-udp-relay does; it is learned from the traffic itself.
-	// An allocation has an entry from first admission until release.
-	mu        sync.RWMutex
-	endpoints map[string]map[string]*net.UDPAddr
+	// owners maps an allocation to the session it was opened for, so that a
+	// release closes it for that session and no other.
+	mu     sync.Mutex
+	owners map[string]string
 }
-
-// errUnknownEndpoint marks a drop caused by a recipient that has not yet
-// spoken. It is distinguished from every other delivery failure because it is
-// the expected state at the start of a match, not a fault.
-var errUnknownEndpoint = errors.New("recipient endpoint has not been learned yet")
-
-// deliveryError wraps a failure raised by the delivery callback, which is the
-// only part of forwarding that runs after the relay has authenticated the
-// sender. Endpoint learning keys off that distinction: an address may be
-// trusted once the packet from it verified against the sender's key, and never
-// before, or a forged header would let anyone rebind a victim's endpoint.
-type deliveryError struct{ err error }
-
-func (e deliveryError) Error() string { return e.err.Error() }
-func (e deliveryError) Unwrap() error { return e.err }
 
 func newNativeRelay(config allocatorConfig, logger *slog.Logger) *nativeRelay {
 	relayConfig := relay.Config{
@@ -62,10 +45,10 @@ func newNativeRelay(config allocatorConfig, logger *slog.Logger) *nativeRelay {
 		BytesPerSecond:   envInt("BINDERY_RELAY_BYTES_PER_SECOND", 1<<20),
 	}
 	return &nativeRelay{
-		service:   relay.New(relayConfig),
-		logger:    logger,
-		lease:     time.Duration(envInt("BINDERY_RELAY_LEASE_SECONDS", 86400)) * time.Second,
-		endpoints: make(map[string]map[string]*net.UDPAddr),
+		service: relay.New(relayConfig),
+		logger:  logger,
+		owners:  make(map[string]string),
+		lease:   time.Duration(envInt("BINDERY_RELAY_LEASE_SECONDS", 86400)) * time.Second,
 	}
 }
 
@@ -76,6 +59,11 @@ func (n *nativeRelay) start() error { return n.service.Start() }
 // how long this deployment intends to carry it.
 func (n *nativeRelay) admitter() externalruntime.RelayAdmitter {
 	return func(admission externalruntime.RelayAdmission) error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if owner, ok := n.owners[admission.RelayAllocationID]; ok && owner != admission.SessionID {
+			return errors.New("relay allocation belongs to another session")
+		}
 		err := n.service.AdmitClient(
 			admission.RelayAllocationID,
 			admission.ClientID,
@@ -89,11 +77,7 @@ func (n *nativeRelay) admitter() externalruntime.RelayAdmitter {
 				"error", err)
 			return err
 		}
-		n.mu.Lock()
-		if n.endpoints[admission.RelayAllocationID] == nil {
-			n.endpoints[admission.RelayAllocationID] = make(map[string]*net.UDPAddr)
-		}
-		n.mu.Unlock()
+		n.owners[admission.RelayAllocationID] = admission.SessionID
 		n.logger.Info("relay admitted client",
 			"allocation_id", admission.RelayAllocationID,
 			"client_id", admission.ClientID,
@@ -107,17 +91,20 @@ func (n *nativeRelay) admitter() externalruntime.RelayAdmitter {
 // packets stop being forwarded and a draining relay can become empty. A
 // repeated release finds nothing to close, which is the intended result.
 func (n *nativeRelay) releaser() externalruntime.RelayReleaser {
-	return func(release externalruntime.RelayRelease) error {
+	return func(_ context.Context, release externalruntime.RelayRelease) error {
 		n.mu.Lock()
-		delete(n.endpoints, release.RelayAllocationID)
-		n.mu.Unlock()
+		defer n.mu.Unlock()
+		if n.owners[release.RelayAllocationID] != release.SessionID {
+			return nil // never opened, already closed, or another session's
+		}
 		err := n.service.CloseAllocation(release.RelayAllocationID, release.ReleasedAt)
 		if errors.Is(err, relay.ErrAllocationNotFound) {
-			return nil
+			err = nil
 		}
 		if err != nil {
 			return err
 		}
+		delete(n.owners, release.RelayAllocationID)
 		n.logger.Info("relay released allocation",
 			"allocation_id", release.RelayAllocationID,
 			"session_id", release.SessionID)
@@ -125,68 +112,8 @@ func (n *nativeRelay) releaser() externalruntime.RelayReleaser {
 	}
 }
 
-// serve runs the datagram loop. It returns only when the socket closes, so
-// callers run it on its own goroutine.
-func (n *nativeRelay) serve(connection *net.UDPConn, limit int) {
-	buffer := make([]byte, 64*1024)
-	for {
-		length, source, readErr := connection.ReadFromUDP(buffer)
-		if readErr != nil {
-			var netErr net.Error
-			if errors.As(readErr, &netErr) && netErr.Timeout() {
-				continue
-			}
-			if errors.Is(readErr, net.ErrClosed) {
-				return
-			}
-			n.logger.Error("udp read failed", "error", readErr)
-			return
-		}
-		datagram := append([]byte(nil), buffer[:length]...)
-		header, peekErr := relayv1.Peek(datagram, limit)
-		if peekErr != nil {
-			continue
-		}
-		err := n.service.Forward(datagram, header.SenderID, time.Now().UTC(), func(recipientID string, output []byte) error {
-			endpoint, ok := n.endpointFor(header.AllocationID, recipientID)
-			if !ok {
-				return deliveryError{err: errUnknownEndpoint}
-			}
-			if _, writeErr := connection.WriteToUDP(output, endpoint); writeErr != nil {
-				return deliveryError{err: writeErr}
-			}
-			return nil
-		})
-		// Learn only from packets the relay authenticated. err == nil proves
-		// that; so does a delivery failure, which can only be reached after
-		// the sender's key verified. Every other error is pre-authentication.
-		var delivery deliveryError
-		if err == nil || errors.As(err, &delivery) {
-			n.learn(header.AllocationID, header.SenderID, source)
-		}
-	}
-}
-
-func (n *nativeRelay) endpointFor(allocationID, clientID string) (*net.UDPAddr, bool) {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	endpoint, ok := n.endpoints[allocationID][clientID]
-	return endpoint, ok
-}
-
-func (n *nativeRelay) learn(allocationID, clientID string, source *net.UDPAddr) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	clients, ok := n.endpoints[allocationID]
-	if !ok {
-		return // released while this packet was being forwarded
-	}
-	if existing, ok := clients[clientID]; ok && existing.String() == source.String() {
-		return
-	}
-	clients[clientID] = source
-	n.logger.Info("relay learned client endpoint", "client_id", clientID, "endpoint", source.String())
-}
+// serve returns only when the socket closes.
+func (n *nativeRelay) serve(connection *net.UDPConn) { n.service.Serve(connection, n.logger) }
 
 // listenAddress resolves the address to bind. BINDERY_RELAY_ADDR wins when it
 // is set; otherwise the relay binds every interface on the port the placement

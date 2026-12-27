@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,9 +35,26 @@ type controlPlane struct {
 	binary string
 	env    []string
 	base   string
-	relay  *net.UDPAddr
 	cmd    *exec.Cmd
-	log    bytes.Buffer
+	log    processLog
+}
+
+// processLog can be read while the process still writes to it.
+type processLog struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (l *processLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buffer.Write(p)
+}
+
+func (l *processLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buffer.String()
 }
 
 func freeAddress(t *testing.T, network string) string {
@@ -57,26 +75,20 @@ func freeAddress(t *testing.T, network string) string {
 	return l.Addr().String()
 }
 
-func startControlPlane(t *testing.T) *controlPlane {
+func startControlPlane(t *testing.T, env ...string) *controlPlane {
 	t.Helper()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "bindery-external-runtime")
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	httpAddr, udpAddr := freeAddress(t, "tcp"), freeAddress(t, "udp")
-	relayAddr, err := net.ResolveUDPAddr("udp", udpAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plane := &controlPlane{t: t, binary: binary, base: "http://" + httpAddr, relay: relayAddr, env: append(os.Environ(),
+	httpAddr := freeAddress(t, "tcp")
+	plane := &controlPlane{t: t, binary: binary, base: "http://" + httpAddr, env: append(append(os.Environ(),
 		"BINDERY_EXTERNAL_RUNTIME_ADDR="+httpAddr,
 		"BINDERY_RELAY_PROVIDER="+binderyNativeProviderID,
-		"BINDERY_RELAY_ENDPOINT="+udpAddr,
-		"BINDERY_RELAY_ADDR="+udpAddr,
 		"BINDERY_BUILD_REVISION="+testBuildRevision,
 		"BINDERY_STATE_PATH="+filepath.Join(dir, "state.json"),
-	)}
+	), env...)}
 	plane.start()
 	t.Cleanup(func() {
 		plane.kill()
@@ -176,6 +188,7 @@ type syntheticMatch struct {
 	sessionID, execID string
 	a, b, observer    *syntheticClient
 	name              string
+	relay             *net.UDPAddr // where the placement sends its clients
 }
 
 func (p *controlPlane) identity(handle string) string {
@@ -185,13 +198,8 @@ func (p *controlPlane) identity(handle string) string {
 	return created.AccountToken
 }
 
-// newMatch creates a session, enrolls two players and one observer and takes
-// the two players to running.
-func (p *controlPlane) newMatch(name string) *syntheticMatch {
-	p.t.Helper()
-	m := &syntheticMatch{p: p, name: name, creator: p.identity(name + "-a")}
-	var session externalruntime.CreateSessionResponse
-	p.must("POST", "/v1/sessions", m.creator, key(name), externalruntime.CreateSessionRequest{
+func syntheticSession() externalruntime.CreateSessionRequest {
+	return externalruntime.CreateSessionRequest{
 		Compatibility: externalruntime.Compatibility{
 			GameFamily: "synthetic", GameVersion: "1", GameHash: testHashA,
 			AdapterID: "bindery.synthetic", AdapterVersion: "1", ModID: "none", ModHash: testHashA, MapID: "none", MapHash: testHashB,
@@ -199,9 +207,22 @@ func (p *controlPlane) newMatch(name string) *syntheticMatch {
 		ParticipantPolicy: externalruntime.ParticipantPolicy{RequiredPlayers: 2, MaximumPlayers: 2, MaximumObservers: 1},
 		Placement:         externalruntime.PlacementIntent{AllowedRegions: []string{"eu-north"}, LatencyP95MS: 150},
 		Capture:           externalruntime.CapturePolicy{SemanticEvents: true, ObserverPreferred: true},
-	}, &session)
+	}
+}
+
+// newMatch creates a session, enrolls two players and one observer and takes
+// the two players to running.
+func (p *controlPlane) newMatch(name string) *syntheticMatch {
+	p.t.Helper()
+	m := &syntheticMatch{p: p, name: name, creator: p.identity(name + "-a")}
+	var session externalruntime.CreateSessionResponse
+	p.must("POST", "/v1/sessions", m.creator, key(name), syntheticSession(), &session)
 	m.sessionID, m.execID = session.PublicSession.SessionID, session.PublicSession.ExecutionID
 	allocation := session.PublicSession.Placement.RelayAllocationID
+	var err error
+	if m.relay, err = net.ResolveUDPAddr("udp", session.PublicSession.Placement.RelayEndpoint); err != nil {
+		p.t.Fatal(err)
+	}
 
 	enroll := func(token, instance string, class externalruntime.ClientClass) *syntheticClient {
 		headers := key(name + instance)
@@ -240,7 +261,7 @@ func (p *controlPlane) newMatch(name string) *syntheticMatch {
 	}
 	m.expectPhase(externalruntime.SessionRunning)
 	// The relay learns an address from a client's first authenticated packet.
-	m.a.send(p.t, m.b.relayClient, p.relay, "hello")
+	m.a.send(p.t, m.b.relayClient, m.relay, "hello")
 	m.exchange("opening")
 	return m
 }
@@ -254,11 +275,11 @@ func (m *syntheticMatch) report(client *syntheticClient, kind string) {
 // exchange proves the relay carries packets both ways between the players.
 func (m *syntheticMatch) exchange(label string) {
 	m.p.t.Helper()
-	m.b.send(m.p.t, m.a.relayClient, m.p.relay, label+" b-to-a")
+	m.b.send(m.p.t, m.a.relayClient, m.relay, label+" b-to-a")
 	if got := string(m.a.receive(m.p.t).Payload); got != label+" b-to-a" {
 		m.p.t.Fatalf("a received %q during %s", got, label)
 	}
-	m.a.send(m.p.t, m.b.relayClient, m.p.relay, label+" a-to-b")
+	m.a.send(m.p.t, m.b.relayClient, m.relay, label+" a-to-b")
 	for {
 		// b may still hold the opening hello if it arrived after b was learned.
 		if got := string(m.b.receive(m.p.t).Payload); got == label+" a-to-b" {
@@ -363,7 +384,8 @@ func TestSyntheticAcceptance(t *testing.T) {
 	if os.Getenv("BINDERY_SYNTHETIC_ACCEPTANCE") != "1" {
 		t.Skip("set BINDERY_SYNTHETIC_ACCEPTANCE=1 (make external-runtime-acceptance)")
 	}
-	plane := startControlPlane(t)
+	udpAddr := freeAddress(t, "udp")
+	plane := startControlPlane(t, "BINDERY_RELAY_ENDPOINT="+udpAddr, "BINDERY_RELAY_ADDR="+udpAddr)
 
 	// ERM-403: every stream that agrees or differs is named by observer and
 	// capture, and a stream covering less says which interval it covered.

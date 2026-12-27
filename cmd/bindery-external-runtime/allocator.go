@@ -47,6 +47,7 @@ type allocatorConfig struct {
 	PolicyVersion string
 	Revision      string
 	ConfigDigest  string
+	Fleet         string // path of the relay list; empty serves one relay
 }
 
 // allocatorConfigFromEnv reads the deployment-owned placement policy. The
@@ -67,6 +68,14 @@ func allocatorConfigFromEnv() (allocatorConfig, error) {
 	if !slices.Contains(servedProviderIDs, config.Provider) {
 		return allocatorConfig{}, fmt.Errorf("this service serves only %v, not %q", servedProviderIDs, config.Provider)
 	}
+	if config.Fleet = strings.TrimSpace(os.Getenv("BINDERY_RELAY_FLEET")); config.Fleet != "" {
+		// Endpoint, region and policy then come from the relay list and the
+		// placement policy, so a leftover single-relay setting is a mistake.
+		if config.Provider != binderyNativeProviderID || config.Endpoint != "" {
+			return allocatorConfig{}, errors.New("BINDERY_RELAY_FLEET needs BINDERY_RELAY_PROVIDER=bindery-native and no BINDERY_RELAY_ENDPOINT")
+		}
+		return config, checkRevision(config.Revision)
+	}
 	if strings.TrimSpace(config.Endpoint) == "" {
 		return allocatorConfig{}, errors.New("BINDERY_RELAY_ENDPOINT must name the private tunnel as host:port")
 	}
@@ -74,11 +83,8 @@ func allocatorConfigFromEnv() (allocatorConfig, error) {
 	if err != nil || host == "" || port == "" {
 		return allocatorConfig{}, fmt.Errorf("BINDERY_RELAY_ENDPOINT %q is not host:port", config.Endpoint)
 	}
-	if !revisionPattern.MatchString(config.Revision) {
-		return allocatorConfig{}, errors.New("BINDERY_BUILD_REVISION must be the full 40-character Git commit")
-	}
-	if revisionPattern.MatchString(buildRevision) && config.Revision != buildRevision {
-		return allocatorConfig{}, errors.New("BINDERY_BUILD_REVISION does not match the revision embedded in the binary")
+	if err := checkRevision(config.Revision); err != nil {
+		return allocatorConfig{}, err
 	}
 	encoded, err := json.Marshal(struct {
 		Provider      string `json:"provider"`
@@ -92,6 +98,16 @@ func allocatorConfigFromEnv() (allocatorConfig, error) {
 	digest := sha256.Sum256(encoded)
 	config.ConfigDigest = "sha256:" + hex.EncodeToString(digest[:])
 	return config, nil
+}
+
+func checkRevision(revision string) error {
+	if !revisionPattern.MatchString(revision) {
+		return errors.New("BINDERY_BUILD_REVISION must be the full 40-character Git commit")
+	}
+	if revisionPattern.MatchString(buildRevision) && revision != buildRevision {
+		return errors.New("BINDERY_BUILD_REVISION does not match the revision embedded in the binary")
+	}
+	return nil
 }
 
 // newRelayAllocator returns the placement seam implementation. Both clients of

@@ -3,15 +3,27 @@ package externalruntime
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bayleafwalker/bindery-core/pkg/relayv1"
 )
 
+var placementCounter atomic.Int64
+
+// uniqueRelayPlacement is the fixture with an allocation of its own, as every
+// allocator must give.
+func uniqueRelayPlacement() PublicPlacement {
+	placement := *fixtureRelayPlacement()
+	placement.RelayAllocationID = fmt.Sprintf("0198c2c3-4d5e-7f60-9123-%012x", placementCounter.Add(1))
+	return placement
+}
+
 func admittingService(t *testing.T, admitter RelayAdmitter) *Service {
 	t.Helper()
 	service := NewServiceWithPlacementAllocator(func(PlacementIntent) (PublicPlacement, error) {
-		return *fixtureRelayPlacement(), nil
+		return uniqueRelayPlacement(), nil
 	})
 	service.SetRelayAdmitter(admitter)
 	return service
@@ -90,7 +102,7 @@ func TestAdmissionCarriesTheClientsOwnKeyAndPlacement(t *testing.T) {
 // native relay, and cncnet-private is configured out of band.
 func TestEnrollmentSucceedsWithoutAnAdmitter(t *testing.T) {
 	service := NewServiceWithPlacementAllocator(func(PlacementIntent) (PublicPlacement, error) {
-		return *fixtureRelayPlacement(), nil
+		return uniqueRelayPlacement(), nil
 	})
 	identity := mustIdentity(t, service, "unadmitted-host")
 	created, err := service.CreateSession(identity.AccountToken, "unadmitted-session", testSessionRequest())

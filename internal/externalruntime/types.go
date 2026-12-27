@@ -1,6 +1,7 @@
 package externalruntime
 
 import (
+	"context"
 	"time"
 
 	"github.com/bayleafwalker/bindery-core/pkg/evidencev1"
@@ -101,6 +102,7 @@ type RelayAdmission struct {
 	SessionID         string
 	PlacementID       string
 	RelayAllocationID string
+	RelayEndpoint     string
 	ClientID          string
 	ClientClass       ClientClass
 	TransportKey      []byte
@@ -127,12 +129,17 @@ type RelayRelease struct {
 // so the relay stops forwarding for a finished session and a draining relay
 // can become empty.
 //
-// A release is delivered at least once: after the session's end is durable,
-// again if the releaser returned an error, and again after a restart. An
-// allocation the relay does not hold, including one no client was ever admitted to,
-// is therefore a success. It is called with the service locked, so it must
-// return promptly and must not call the service.
-type RelayReleaser func(RelayRelease) error
+// The release of a recorded session is delivered at least once: after its end
+// is durable, again after an error, and again after a restart. The release of
+// a placement whose session was never recorded is retried only while this
+// process lives, because nothing durable names it; a provider that outlives
+// the process must compare its table with RelayHolds. An allocation the relay
+// does not hold is a success, and one it holds for another session must be
+// left alone.
+//
+// It is called without the service lock, from the goroutine of RunReleases,
+// and should give up when the context ends.
+type RelayReleaser func(context.Context, RelayRelease) error
 
 type CapturePolicy struct {
 	SemanticEvents    bool `json:"semantic_events"`

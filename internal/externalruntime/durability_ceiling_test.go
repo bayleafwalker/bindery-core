@@ -37,7 +37,7 @@ func TestDurabilityCeilingIsMeasured(t *testing.T) {
 		t.Fatal(err)
 	}
 	service, err := OpenPersistentService(func(PlacementIntent) (PublicPlacement, error) {
-		return *fixtureRelayPlacement(), nil
+		return uniqueRelayPlacement(), nil
 	}, store)
 	if err != nil {
 		t.Fatal(err)

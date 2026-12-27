@@ -64,7 +64,7 @@ verify-external-runtime: test-race vet lint-charts redaction
 # Synthetic clients against the built control plane and native relay. Takes a
 # little over the two-minute client lease. Not a game run.
 external-runtime-acceptance:
-	BINDERY_SYNTHETIC_ACCEPTANCE=1 go test -count=1 -v -run '^TestSyntheticAcceptance$$' ./cmd/bindery-external-runtime
+	BINDERY_SYNTHETIC_ACCEPTANCE=1 go test -count=1 -v -run '^Test(Synthetic|Fleet)Acceptance$$' ./cmd/bindery-external-runtime
 
 # ERH-007's third-party run: a real OpenTTD server, real game clients, and the
 # control plane, all as separate processes. The game is fetched into a user

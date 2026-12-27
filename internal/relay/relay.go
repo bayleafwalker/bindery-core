@@ -3,6 +3,8 @@ package relay
 import (
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +33,7 @@ var (
 	ErrRateLimited        = errors.New("packet or byte rate limit exceeded")
 	ErrLeaseExpired       = errors.New("relay allocation lease expired")
 	ErrNoRelayCapacity    = errors.New("no relay satisfies placement and capacity policy")
+	ErrAtCapacity         = errors.New("relay has no free allocation")
 )
 
 type Config struct {
@@ -38,6 +41,9 @@ type Config struct {
 	PacketsPerSecond int
 	BytesPerSecond   int
 	TelemetryBuffer  int
+	// MaxAllocations bounds how many sessions the relay carries at once. Zero
+	// means no bound, which is what a relay outside a fleet has.
+	MaxAllocations int
 }
 
 func (c Config) withDefaults() Config {
@@ -101,6 +107,7 @@ type client struct {
 	window     relayv1.ReplayWindow
 	packetRate tokenBucket
 	byteRate   tokenBucket
+	address    *net.UDPAddr // learned, see Serve
 }
 
 type allocation struct {
@@ -113,6 +120,7 @@ type Relay struct {
 	mu          sync.RWMutex
 	state       State
 	failure     string
+	drainUntil  time.Time // zero when the drain has no deadline
 	config      Config
 	allocations map[string]*allocation
 	metrics     Metrics
@@ -152,6 +160,57 @@ func (r *Relay) BeginDrain() error {
 	return nil
 }
 
+// DrainDeadlineExceeded is the failure reason of a relay whose drain was cut
+// short with sessions still on it.
+const DrainDeadlineExceeded = "drain-deadline-exceeded"
+
+// DrainBy begins a drain that ends at the deadline whether or not the relay is
+// empty. It may be repeated: a repeat can bring the deadline forward and never
+// moves it back, or a control part that repeats its orders would keep a stuck
+// drain alive for ever.
+func (r *Relay) DrainBy(deadline time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.state {
+	case Accepting:
+		r.state = Draining
+		r.drainUntil = deadline
+	case Draining:
+		if r.drainUntil.IsZero() || deadline.Before(r.drainUntil) {
+			r.drainUntil = deadline
+		}
+	case Empty:
+	default:
+		return fmt.Errorf("drain from %s: %w", r.state, ErrRelayUnavailable)
+	}
+	r.settleDrainLocked()
+	return nil
+}
+
+func (r *Relay) settleDrainLocked() {
+	if r.state == Draining && len(r.allocations) == 0 {
+		r.state = Empty
+	}
+}
+
+// Tick drops allocations whose lease has ended and enforces the drain
+// deadline. Without it a lease that nobody closes would hold capacity, and a
+// drain, until the process ends.
+func (r *Relay) Tick(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, allocation := range r.allocations {
+		if allocation.leaseUntil.Before(now) {
+			delete(r.allocations, id)
+			r.emitLocked(TelemetryEvent{Kind: "allocation.expired", AllocationID: id, OccurredAt: now.UTC()})
+		}
+	}
+	r.settleDrainLocked()
+	if r.state == Draining && !r.drainUntil.IsZero() && !now.Before(r.drainUntil) {
+		r.failLocked(DrainDeadlineExceeded, now)
+	}
+}
+
 func (r *Relay) MarkTerminating() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -165,9 +224,62 @@ func (r *Relay) MarkTerminating() error {
 func (r *Relay) Fail(reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.failLocked(reason, time.Now())
+}
+
+func (r *Relay) failLocked(reason string, now time.Time) {
 	r.failure = reason
 	r.state = Failed
-	r.emitLocked(TelemetryEvent{Kind: "relay.failed", Reason: reason, OccurredAt: time.Now().UTC()})
+	r.emitLocked(TelemetryEvent{Kind: "relay.failed", Reason: reason, OccurredAt: now.UTC()})
+}
+
+// Reserve holds a place for a session before any client is admitted. The relay
+// counts its own places, so two sessions competing for the last one cannot
+// both get it whatever the control part believes. Reserving again is a no-op.
+func (r *Relay) Reserve(allocationID string, leaseUntil time.Time) error {
+	if _, err := relayv1.PeekMustUUID(allocationID); err != nil {
+		return err
+	}
+	if leaseUntil.IsZero() {
+		return errors.New("allocation lease is required")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.allocations[allocationID]; ok {
+		return nil
+	}
+	if err := r.roomLocked(); err != nil {
+		return err
+	}
+	r.allocations[allocationID] = &allocation{id: allocationID, leaseUntil: leaseUntil.UTC(), clients: make(map[string]*client)}
+	return nil
+}
+
+func (r *Relay) roomLocked() error {
+	if r.state != Accepting {
+		return ErrNotAccepting
+	}
+	if r.config.MaxAllocations > 0 && len(r.allocations) >= r.config.MaxAllocations {
+		return ErrAtCapacity
+	}
+	return nil
+}
+
+// Table returns the relay's state and the clients of every allocation it
+// holds, both read at one instant.
+func (r *Relay) Table() (state State, failure string, allocations map[string][]string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	allocations = make(map[string][]string, len(r.allocations))
+	for id, allocation := range r.allocations {
+		clients := make([]string, 0, len(allocation.clients))
+		for clientID := range allocation.clients {
+			clients = append(clients, clientID)
+		}
+		slices.Sort(clients)
+		allocations[id] = clients
+	}
+	return r.state, r.failure, allocations
 }
 
 func (r *Relay) RegisterAllocation(allocationID string, clients map[string][]byte, leaseUntil time.Time) error {
@@ -179,8 +291,10 @@ func (r *Relay) RegisterAllocation(allocationID string, clients map[string][]byt
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != Accepting {
-		return ErrNotAccepting
+	if _, replaces := r.allocations[allocationID]; !replaces || r.state != Accepting {
+		if err := r.roomLocked(); err != nil {
+			return err
+		}
 	}
 	if leaseUntil.IsZero() {
 		return errors.New("allocation lease is required")
@@ -207,6 +321,10 @@ func (r *Relay) RegisterAllocation(allocationID string, clients map[string][]byt
 // window and rate buckets, which is what a client that re-enrolled needs.
 // leaseUntil only ever extends an existing lease: an allocation must not be
 // shortened by a later arrival.
+//
+// A draining relay still admits to an allocation it holds. The session was
+// placed before the drain and has nowhere else to go; refusing its second
+// player would fail the match the drain is meant to let finish.
 func (r *Relay) AdmitClient(allocationID, clientID string, key []byte, leaseUntil time.Time) error {
 	if allocationID == "" || clientID == "" {
 		return errors.New("allocation and client are required")
@@ -219,14 +337,16 @@ func (r *Relay) AdmitClient(allocationID, clientID string, key []byte, leaseUnti
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state != Accepting {
-		return ErrNotAccepting
+	existing, ok := r.allocations[allocationID]
+	if !ok || (r.state != Accepting && r.state != Draining) {
+		if err := r.roomLocked(); err != nil {
+			return err
+		}
 	}
 	admitted, err := r.newClientLocked(clientID, key)
 	if err != nil {
 		return err
 	}
-	existing, ok := r.allocations[allocationID]
 	if !ok {
 		r.allocations[allocationID] = &allocation{id: allocationID, leaseUntil: leaseUntil.UTC(), clients: map[string]*client{clientID: admitted}}
 		return nil
@@ -255,9 +375,7 @@ func (r *Relay) CloseAllocation(allocationID string, now time.Time) error {
 		return ErrAllocationNotFound
 	}
 	delete(r.allocations, allocationID)
-	if r.state == Draining && len(r.allocations) == 0 {
-		r.state = Empty
-	}
+	r.settleDrainLocked()
 	r.emitLocked(TelemetryEvent{Kind: "allocation.closed", AllocationID: allocationID, OccurredAt: now.UTC()})
 	return nil
 }

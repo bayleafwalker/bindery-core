@@ -591,7 +591,7 @@ func restoreCaptures(snapshot serviceSnapshot, sessions map[string]*sessionRecor
 
 func (s *Service) commitLocked(before serviceSnapshot) error {
 	if s.stateStore == nil {
-		s.releaseRelaysLocked(s.now())
+		s.queueReleasesLocked(s.now())
 		return nil
 	}
 	if err := s.stateStore.Save(s.snapshotLocked()); err != nil {
@@ -600,6 +600,6 @@ func (s *Service) commitLocked(before serviceSnapshot) error {
 		}
 		return domainError("STATE_PERSISTENCE_FAILED", "control-state persistence failed; the mutation was rolled back")
 	}
-	s.releaseRelaysLocked(s.now())
+	s.queueReleasesLocked(s.now())
 	return nil
 }

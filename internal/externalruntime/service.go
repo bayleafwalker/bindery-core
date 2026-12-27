@@ -84,8 +84,10 @@ type Service struct {
 
 	// Release bookkeeping is deliberately not in the snapshot. Losing it costs
 	// a repeated release, which the seam allows; persisting it could lose one.
-	releaseQueued   map[string]struct{}     // by session id
-	pendingReleases map[string]RelayRelease // by relay allocation id
+	releaseQueued   map[string]struct{} // by session id
+	pendingReleases map[releaseKey]*pendingRelease
+	releaseWake     chan struct{}
+	releaseDelivery sync.Mutex // one delivery pass at a time; never held with mu
 }
 
 func NewService() *Service {
@@ -114,7 +116,8 @@ func NewServiceWithPlacementAllocator(allocator PlacementAllocator) *Service {
 		enrollmentIdempotency: make(map[string]enrollmentCreateReplay),
 		evidenceIdempotency:   make(map[string]evidenceCreateReplay),
 		releaseQueued:         make(map[string]struct{}),
-		pendingReleases:       make(map[string]RelayRelease),
+		pendingReleases:       make(map[releaseKey]*pendingRelease),
+		releaseWake:           make(chan struct{}, 1),
 	}
 }
 
@@ -228,7 +231,14 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 		return CreateSessionResponse{}, fmt.Errorf("create execution id: %w", err)
 	}
 	placement, err := resolvePlacement(s.placementAllocator, req.Placement, sessionID, now)
+	if placement != nil && s.allocationUsedLocked(placement.RelayAllocationID) {
+		// Two sessions on one allocation would share a relay table entry, and
+		// the first to end would close it under the other. It is the other
+		// session's, so it is not released here either.
+		return CreateSessionResponse{}, domainError("PLACEMENT_INVALID", "relay allocation id was already used")
+	}
 	if err != nil {
+		s.abandonPlacementLocked(placement, now)
 		return CreateSessionResponse{}, err
 	}
 	join, joinVerifier, err := newCredential()
@@ -569,6 +579,7 @@ func (s *Service) admitToRelayLocked(session *sessionRecord, clientID string, cl
 		SessionID:         session.SessionID,
 		PlacementID:       session.Placement.PlacementID,
 		RelayAllocationID: session.Placement.RelayAllocationID,
+		RelayEndpoint:     session.Placement.RelayEndpoint,
 		ClientID:          clientID,
 		ClientClass:       class,
 		TransportKey:      key,
@@ -660,7 +671,6 @@ func (s *Service) Converge(now time.Time) error {
 func (s *Service) convergeAndPersistLocked(now time.Time) error {
 	before := s.snapshotLocked()
 	if !s.convergeLocked(now) {
-		s.releaseRelaysLocked(now) // retries what a relay refused earlier
 		return nil
 	}
 	return s.commitLocked(before)
@@ -687,7 +697,11 @@ func (s *Service) convergeLocked(now time.Time) bool {
 				transitionEnrollment(enrollment, from, enrollment.Phase, "lease-converger", "client-lease-expired", now)
 				changed = true
 			}
-			if enrollment.ClientClass == ClientPlayer && session.Phase == SessionRunning {
+			// A player who never reported ready took a place and no part. Its
+			// lapse gives the place back; the match it never joined goes on
+			// for as long as it has the ready players it requires.
+			idle := (from == EnrollmentIssued || from == EnrollmentRegistered) && readyPlayers(session) >= session.ParticipantPolicy.RequiredPlayers
+			if enrollment.ClientClass == ClientPlayer && session.Phase == SessionRunning && !idle {
 				transitionSession(session, SessionFailed, "lease-converger", "required-player-lease-expired", now)
 				changed = true
 			}

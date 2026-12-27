@@ -1,12 +1,17 @@
 package relay
 
 import (
+	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
 )
 
-const PlacementPolicyVersion = "latency-capacity-v1"
+// PlacementPolicyVersion names the rules ChoosePlacement applies. v2 excludes a
+// relay with no remaining packet rate, and ranks by capacity alone when the
+// request names no participants; v1 did neither.
+const PlacementPolicyVersion = "latency-capacity-v2"
 
 // Exclusion says why the policy did not consider a candidate. A candidate that
 // fails several constraints records the first, in the order declared here.
@@ -15,10 +20,16 @@ type Exclusion string
 const (
 	ExcludedNotAccepting Exclusion = "relay-not-accepting"
 	ExcludedRegion       Exclusion = "region-not-allowed"
+	ExcludedNoCapacity   Exclusion = "no-remaining-capacity"
 	ExcludedRTTMissing   Exclusion = "participant-rtt-missing"
 	ExcludedRTTOverLimit Exclusion = "participant-rtt-over-limit"
+
+	// ExclusionNotRecorded is only ever read, from a record older than this field.
+	ExclusionNotRecorded Exclusion = "not-recorded"
 )
 
+// PlacementRequest with no ParticipantIDs says that nothing is known about
+// latency yet. LatencyP95MS is then recorded and cannot be enforced.
 type PlacementRequest struct {
 	AllowedRegions []string `json:"allowed_regions"`
 	ParticipantIDs []string `json:"participant_ids"`
@@ -45,7 +56,19 @@ type CandidateInput struct {
 	RemainingEgressBytesPS int            `json:"remaining_egress_bytes_per_second"`
 	ParticipantRTTMS       map[string]int `json:"participant_rtt_ms"`
 	// Exclusion is empty for a candidate that was eligible, chosen or not.
-	Exclusion Exclusion `json:"exclusion,omitempty"`
+	Exclusion Exclusion `json:"exclusion"`
+}
+
+// UnmarshalJSON marks an input written before exclusions were recorded.
+// Leaving it empty would claim that the candidate was eligible.
+func (i *CandidateInput) UnmarshalJSON(encoded []byte) error {
+	type plain CandidateInput
+	decoded := plain{Exclusion: ExclusionNotRecorded}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return err
+	}
+	*i = CandidateInput(decoded)
+	return nil
 }
 
 // Candidate is the recorded input without the verdict, for replaying a
@@ -72,7 +95,30 @@ type Decision struct {
 	Inputs                  []CandidateInput `json:"inputs"`
 }
 
+// Limits on what one decision records. Regions and participants come from
+// clients, and a decision is written out whole.
+const (
+	MaxPlacementCandidates = 256
+	maxPlacementNames      = 64
+	maxPlacementNameBytes  = 128
+)
+
+// ErrPlacementTooLarge refuses a request before anything of it is recorded.
+var ErrPlacementTooLarge = errors.New("placement request exceeds the record limits")
+
+func placementTooLarge(request PlacementRequest, candidates []Candidate) bool {
+	if len(candidates) > MaxPlacementCandidates || len(request.AllowedRegions) > maxPlacementNames || len(request.ParticipantIDs) > maxPlacementNames || len(request.PolicyVersion) > maxPlacementNameBytes {
+		return true
+	}
+	long := func(name string) bool { return len(name) > maxPlacementNameBytes }
+	return slices.ContainsFunc(request.AllowedRegions, long) || slices.ContainsFunc(request.ParticipantIDs, long) ||
+		slices.ContainsFunc(candidates, func(c Candidate) bool { return long(c.ProviderID) || long(c.RelayID) || long(c.Region) })
+}
+
 func ChoosePlacement(request PlacementRequest, candidates []Candidate) (Decision, error) {
+	if placementTooLarge(request, candidates) {
+		return Decision{}, ErrPlacementTooLarge
+	}
 	policy := request.PolicyVersion
 	if policy == "" {
 		policy = PlacementPolicyVersion
@@ -93,8 +139,12 @@ func ChoosePlacement(request PlacementRequest, candidates []Candidate) (Decision
 	eligible := make([]ranked, 0, len(candidates))
 	for _, candidate := range candidates {
 		values, exclusion := admissibleRTTs(request, candidate)
-		inputs = append(inputs, CandidateInput{ProviderID: candidate.ProviderID, RelayID: candidate.RelayID, Region: candidate.Region, State: candidate.State, RemainingPacketRate: candidate.RemainingPacketRate, RemainingEgressBytesPS: candidate.RemainingEgressBytesPS, ParticipantRTTMS: cloneRTTs(candidate.ParticipantRTTMS), Exclusion: exclusion})
+		inputs = append(inputs, CandidateInput{ProviderID: candidate.ProviderID, RelayID: candidate.RelayID, Region: candidate.Region, State: candidate.State, RemainingPacketRate: candidate.RemainingPacketRate, RemainingEgressBytesPS: candidate.RemainingEgressBytesPS, ParticipantRTTMS: participantRTTs(request, candidate), Exclusion: exclusion})
 		if exclusion != "" {
+			continue
+		}
+		if len(values) == 0 {
+			eligible = append(eligible, ranked{candidate: candidate})
 			continue
 		}
 		sum := 0
@@ -143,8 +193,8 @@ func admissibleRTTs(request PlacementRequest, candidate Candidate) ([]int, Exclu
 	if !slices.Contains(request.AllowedRegions, candidate.Region) {
 		return nil, ExcludedRegion
 	}
-	if len(request.ParticipantIDs) == 0 {
-		return nil, ExcludedRTTMissing
+	if candidate.RemainingPacketRate <= 0 {
+		return nil, ExcludedNoCapacity
 	}
 	values := make([]int, 0, len(request.ParticipantIDs))
 	for _, participant := range request.ParticipantIDs {
@@ -155,10 +205,22 @@ func admissibleRTTs(request PlacementRequest, candidate Candidate) ([]int, Exclu
 		values = append(values, rtt)
 	}
 	sort.Ints(values)
-	if request.LatencyP95MS > 0 && values[len(values)-1] > request.LatencyP95MS {
+	if request.LatencyP95MS > 0 && len(values) > 0 && values[len(values)-1] > request.LatencyP95MS {
 		return nil, ExcludedRTTOverLimit
 	}
 	return values, ""
+}
+
+// participantRTTs keeps the probes the decision was about. Others belong to
+// people who have nothing to do with it.
+func participantRTTs(request PlacementRequest, candidate Candidate) map[string]int {
+	result := make(map[string]int, len(request.ParticipantIDs))
+	for _, participant := range request.ParticipantIDs {
+		if rtt, ok := candidate.ParticipantRTTMS[participant]; ok {
+			result[participant] = rtt
+		}
+	}
+	return result
 }
 
 func cloneRTTs(values map[string]int) map[string]int {
