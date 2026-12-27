@@ -13,20 +13,22 @@ not carried a game.
 
 1. **Create.** The control plane chooses a relay with `ChoosePlacement` and
    reserves a place on it. If the relay refuses or does not answer within a
-   second, it chooses again without that relay. Clients are sent to the relay's
+   second, it chooses again without that relay, after asking all the others at
+   once which of them still answer. All of it takes at most three seconds. Clients are sent to the relay's
    own endpoint, which stays the same for the whole session.
 2. **Enroll.** The client's transport key goes to that relay over the control
    channel. If the relay cannot take it, the enrollment fails and can be retried.
 3. **End.** The allocation is closed.
 
-Creating a session and enrolling wait for the relay while the control plane is
-locked, for at most a second per relay that has just stopped answering. After
-that the relay is skipped until it answers again.
+Only the request itself waits for a relay. Other requests, heartbeats among them,
+go on. A relay that did not answer is skipped until it answers again.
 
 ## Reconciliation
 
 Every two seconds, and right after a session ends, the control plane asks every
-relay for its table and compares it with its own sessions:
+relay for its table and compares it with its own sessions. Each relay is handled
+on its own, with at most three calls of one second each, so a slow one delays
+nothing about the others.
 
 | Found | Done |
 | --- | --- |
@@ -36,6 +38,11 @@ relay for its table and compares it with its own sessions:
 | The relay says it failed | its sessions fail, `relay-failed` |
 | Its drain ran out of time | its sessions fail, `drain-deadline-exceeded` |
 
+A place reserved for a session still being created is left alone for 30 seconds.
+One round closes up to 256 allocations on a relay; the rest wait for the next.
+A call that times out takes its connection with it, so a connection that died
+silently costs one poll.
+
 A session that no player has joined is not failed; it can still be joined if the
 relay comes back, and expires otherwise. No session moves to another relay.
 
@@ -43,6 +50,15 @@ A relay that was only cut off from the control plane keeps carrying its matches.
 If that lasts longer than the loss time, those sessions are on record as failed
 while the players still play. The record stays, and the relay closes them when
 it is reachable again.
+
+## What a relay can do to the others
+
+Nothing, through the control plane. Every relay obeys the control plane's
+certificate, so the control plane sends it only to the `control_url` in the list:
+it follows no redirect, and nothing a relay answers becomes part of an address, a
+path or a method. A table is refused if it is over 1 MiB, 1024 allocations or 8192
+clients, or holds a malformed id or an unknown state; the relay then counts as not
+answering. A hostile relay can still harm the sessions placed on it.
 
 ## Restarts
 
@@ -89,7 +105,7 @@ Relay:
 | `BINDERY_RELAY_CONTROL_TLS_CERT`, `_KEY`, `_CA` | | certificate for server authentication, naming the host in `control_url` |
 | `BINDERY_RELAY_ID` | | as in the relay list |
 | `BINDERY_RELAY_ADDR` | `:40000` | UDP |
-| `BINDERY_RELAY_MAX_ALLOCATIONS` | 64 | places |
+| `BINDERY_RELAY_MAX_ALLOCATIONS` | 64 | places, at most 1024 |
 | `BINDERY_RELAY_DRAIN_SECONDS` | 3600 | used on SIGTERM |
 | `BINDERY_RELAY_ADMIN_ADDR` | `:9090` | `/readyz` and `/metrics`, no authentication |
 
@@ -105,6 +121,11 @@ invalid is logged, and the previous one stays in use.
    "draining": true}
 ]}
 ```
+
+A relay is known by its `relay_id`; its `endpoint` and `control_url` can be
+corrected at any time without a drain. Sessions placed at the former endpoint stay
+with it while this control plane runs. After a restart only the listed endpoint is
+known, and sessions on record at the former one fail as `relay-lost`.
 
 To add a relay, start it and add its entry. To remove one, set `draining`, wait
 until `bindery_relay_allocations` is 0, stop it, then remove the entry. An entry

@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/bayleafwalker/bindery-core/internal/relay"
+
+	"github.com/bayleafwalker/bindery-core/pkg/relayv1"
 )
 
 // Table is what a relay reports about itself.
@@ -32,13 +34,60 @@ type Table struct {
 	Allocations      map[string][]string `json:"allocations"` // allocation id -> client ids
 }
 
+// What one relay may hold and say. A relay is refused its start with more, so
+// an answer beyond these is not a busy relay but a broken or hostile one.
+const (
+	MaxAllocations = 1024
+	MaxClients     = 8192 // over all allocations
+
+	maxTableBytes   = 1 << 20 // a full table is under half of it
+	maxErrorBytes   = 4 << 10
+	maxCloses       = 256 // allocations named by one close
+	maxRequestBytes = 16 << 10
+	maxPacketRate   = 10_000_000
+	maxByteRate     = 10_000_000_000
+)
+
+// check refuses a table no relay of ours would send and bounds the numbers in
+// one that is only odd. What a relay says is used to choose among relays and to
+// decide about its own sessions; it never becomes part of an address or a path.
+func (t *Table) check(relayID string) error {
+	if t.RelayID != relayID {
+		return fmt.Errorf("control address answers as relay %.64q", t.RelayID)
+	}
+	switch t.State {
+	case relay.Starting, relay.Accepting, relay.Draining, relay.Empty, relay.Terminating, relay.Failed:
+	default:
+		return fmt.Errorf("relay reports the unknown state %.64q", t.State)
+	}
+	if len(t.Failure) > 256 || len(t.Allocations) > MaxAllocations {
+		return errors.New("relay table is over its limits")
+	}
+	clients := 0
+	for id, held := range t.Allocations {
+		clients += len(held)
+		for _, id := range append([]string{id}, held...) {
+			if _, err := relayv1.PeekMustUUID(id); err != nil {
+				return errors.New("relay table holds a malformed id")
+			}
+		}
+	}
+	if clients > MaxClients {
+		return errors.New("relay table is over its limits")
+	}
+	t.MaxAllocations = min(max(t.MaxAllocations, 0), MaxAllocations)
+	t.PacketsPerSecond = min(max(t.PacketsPerSecond, 0), maxPacketRate)
+	t.BytesPerSecond = min(max(t.BytesPerSecond, 0), maxByteRate)
+	return nil
+}
+
 // Control is one relay as the control plane reaches it. Durations rather than
 // instants cross the wire, so the two clocks need not agree.
 type Control interface {
 	Table(ctx context.Context) (Table, error)
 	Reserve(ctx context.Context, allocationID string, lease time.Duration) error
 	Admit(ctx context.Context, allocationID, clientID string, key []byte, lease time.Duration) error
-	Close(ctx context.Context, allocationID string) error
+	Close(ctx context.Context, allocationIDs []string) error // at most maxCloses
 	Drain(ctx context.Context, within time.Duration) error
 }
 
@@ -46,6 +95,8 @@ type controlRequest struct {
 	ClientID     string `json:"client_id,omitempty"`
 	TransportKey []byte `json:"transport_key,omitempty"`
 	Milliseconds int64  `json:"milliseconds"`
+
+	AllocationIDs []string `json:"allocation_ids,omitempty"`
 }
 
 type controlError struct {
@@ -103,7 +154,7 @@ func NewHandler(relayID string, service *relay.Relay, config relay.Config, clock
 	order := func(pattern string, act func(r *http.Request, request controlRequest, now time.Time) error) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			var request controlRequest
-			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&request); err != nil {
 				refuse(w, "rejected")
@@ -143,9 +194,11 @@ func NewHandler(relayID string, service *relay.Relay, config relay.Config, clock
 	order("POST /control/v1/allocations/{id}/clients", func(r *http.Request, request controlRequest, now time.Time) error {
 		return service.AdmitClient(r.PathValue("id"), request.ClientID, request.TransportKey, until(now, request))
 	})
-	order("POST /control/v1/allocations/{id}/close", func(r *http.Request, _ controlRequest, now time.Time) error {
-		if err := service.CloseAllocation(r.PathValue("id"), now); !errors.Is(err, relay.ErrAllocationNotFound) {
-			return err
+	order("POST /control/v1/close", func(_ *http.Request, request controlRequest, now time.Time) error {
+		for _, id := range request.AllocationIDs {
+			if err := service.CloseAllocation(id, now); err != nil && !errors.Is(err, relay.ErrAllocationNotFound) {
+				return err
+			}
 		}
 		return nil
 	})
@@ -167,9 +220,30 @@ type httpControl struct {
 	client   *http.Client
 }
 
-// Dial returns the control plane's side of the channel to one relay.
+// Dial returns the control plane's side of the channel to one relay. Use a
+// client of its own for each, from NewHTTPClient.
+//
+// It never follows a redirect. The client holds the certificate every relay
+// obeys, so a relay that could send it elsewhere could command the others.
 func Dial(baseURL, identity string, client *http.Client) Control {
-	return &httpControl{base: baseURL, identity: identity, client: client}
+	direct := *client
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &httpControl{base: baseURL, identity: identity, client: &direct}
+}
+
+// NewHTTPClient returns a client for one relay's control channel.
+//
+// It takes no proxy from the environment, because the channel carries transport
+// keys. It stays on HTTP/1.1, where a call that times out takes its connection
+// with it: over HTTP/2 every later call would share a connection that died
+// silently, and a healthy relay would be given up as lost.
+func NewHTTPClient(tlsConfig *tls.Config) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig:        tlsConfig,
+		TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{},
+		IdleConnTimeout:        time.Minute,
+		MaxResponseHeaderBytes: 16 << 10,
+	}}
 }
 
 func (c *httpControl) call(ctx context.Context, method, path string, request *controlRequest, response any) error {
@@ -188,10 +262,11 @@ func (c *httpControl) call(ctx context.Context, method, path string, request *co
 	httpRequest.Header.Set(controllerHeader, c.identity)
 	result, err := c.client.Do(httpRequest)
 	if err != nil {
+		c.client.CloseIdleConnections() // they may be as dead as this one; dial again
 		return err
 	}
 	defer result.Body.Close()
-	limited := io.LimitReader(result.Body, 16<<20)
+	limited := io.LimitReader(result.Body, maxErrorBytes)
 	if result.StatusCode == http.StatusConflict {
 		var refusal controlError
 		if err := json.NewDecoder(limited).Decode(&refusal); err == nil && refusals[refusal.Code] != nil {
@@ -204,7 +279,7 @@ func (c *httpControl) call(ctx context.Context, method, path string, request *co
 	if response == nil {
 		return nil
 	}
-	return json.NewDecoder(limited).Decode(response)
+	return json.NewDecoder(io.LimitReader(result.Body, maxTableBytes)).Decode(response)
 }
 
 func (c *httpControl) Table(ctx context.Context) (Table, error) {
@@ -221,8 +296,8 @@ func (c *httpControl) Admit(ctx context.Context, allocationID, clientID string, 
 	return c.call(ctx, http.MethodPost, "/allocations/"+url.PathEscape(allocationID)+"/clients", &controlRequest{ClientID: clientID, TransportKey: key, Milliseconds: lease.Milliseconds()}, nil)
 }
 
-func (c *httpControl) Close(ctx context.Context, allocationID string) error {
-	return c.call(ctx, http.MethodPost, "/allocations/"+url.PathEscape(allocationID)+"/close", &controlRequest{}, nil)
+func (c *httpControl) Close(ctx context.Context, allocationIDs []string) error {
+	return c.call(ctx, http.MethodPost, "/close", &controlRequest{AllocationIDs: allocationIDs}, nil)
 }
 
 func (c *httpControl) Drain(ctx context.Context, within time.Duration) error {

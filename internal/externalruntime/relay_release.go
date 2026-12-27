@@ -94,16 +94,19 @@ func (s *Service) allocationUsedLocked(allocationID string) bool {
 // DeliverReleases makes one pass over the releases that are due and returns
 // when the next one is, or false when none is left. The service is not locked
 // while the releaser runs, so a slow relay delays only other releases. A
-// session that is over stays over, so nothing can overtake a queued release.
+// session that is over stays over, so nothing can overtake a queued release. A
+// release queued again while it is being delivered is delivered again.
 func (s *Service) DeliverReleases(ctx context.Context, now time.Time) (time.Time, bool) {
 	s.releaseDelivery.Lock()
 	defer s.releaseDelivery.Unlock()
 	s.mu.RLock()
 	releaser := s.relayReleaser
 	var due []pendingRelease
-	for _, pending := range s.pendingReleases {
+	queued := map[releaseKey]*pendingRelease{}
+	for key, pending := range s.pendingReleases {
 		if !pending.due.After(now) {
 			due = append(due, *pending)
+			queued[key] = pending
 		}
 	}
 	s.mu.RUnlock()
@@ -123,9 +126,11 @@ func (s *Service) DeliverReleases(ctx context.Context, now time.Time) (time.Time
 		cancel()
 		s.mu.Lock()
 		key := releaseKey{release.SessionID, release.RelayAllocationID}
-		if err == nil {
+		if pending := s.pendingReleases[key]; pending != queued[key] {
+			// queued again meanwhile
+		} else if err == nil {
 			delete(s.pendingReleases, key)
-		} else if pending := s.pendingReleases[key]; pending != nil {
+		} else {
 			wait := releaseBackoffMax
 			if pending.refusals < 6 {
 				wait = min(wait, releaseBackoff<<pending.refusals)

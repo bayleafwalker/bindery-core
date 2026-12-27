@@ -126,3 +126,19 @@ func TestAnExpiredLeaseGivesItsPlaceBack(t *testing.T) {
 		t.Fatalf("state = %s, want Empty once the last lease ended", relay.State())
 	}
 }
+
+func TestClientsAreBoundedOverAllAllocations(t *testing.T) {
+	r := startedRelay(t, Config{MaxClients: 2})
+	lease, key := time.Now().Add(time.Hour), make([]byte, 32)
+	for n := range 2 {
+		if err := r.AdmitClient(allocationNumber(n), allocationNumber(10+n), key, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.AdmitClient(allocationNumber(0), allocationNumber(12), key, lease); !errors.Is(err, ErrAtCapacity) {
+		t.Fatalf("third client: %v", err)
+	}
+	if err := r.AdmitClient(allocationNumber(0), allocationNumber(10), key, lease); err != nil {
+		t.Fatalf("a client that enrolls again: %v", err)
+	}
+}

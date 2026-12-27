@@ -31,6 +31,10 @@ func runFleetRelay(config relay.Config, logger *slog.Logger) error {
 		return errors.New("a fleet relay takes its allocations from the control plane, not from the environment")
 	}
 	config.MaxAllocations = envInt("BINDERY_RELAY_MAX_ALLOCATIONS", 64)
+	if config.MaxAllocations > relayfleet.MaxAllocations {
+		return fmt.Errorf("BINDERY_RELAY_MAX_ALLOCATIONS is over %d", relayfleet.MaxAllocations)
+	}
+	config.MaxClients = relayfleet.MaxClients
 	drainWithin := time.Duration(envInt("BINDERY_RELAY_DRAIN_SECONDS", 3600)) * time.Second
 	tlsConfig, err := relayfleet.TLSFiles{
 		Cert: os.Getenv("BINDERY_RELAY_CONTROL_TLS_CERT"),

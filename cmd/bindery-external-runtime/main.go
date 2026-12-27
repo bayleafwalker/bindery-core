@@ -58,7 +58,7 @@ func main() {
 		// The relays kept running. Ask them what they hold before serving.
 		service.SetRelayAdmitter(fleet.admitter())
 		service.SetRelayReleaser(fleet.releaser())
-		fleet.reconcile(service)
+		fleet.logRound(fleet.startRound(service))
 		go fleet.run(service)
 	} else {
 		// No in-process allocation survives a restart, whichever provider is

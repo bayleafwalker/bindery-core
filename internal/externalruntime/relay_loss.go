@@ -17,9 +17,9 @@ type RelayHold struct {
 }
 
 // RelayHolds lists the claims of every session that is not over and is placed
-// on relayProviderID. Because an enrollment admits to the relay and commits
-// under one lock, a relay asked for its table after this returns must know
-// every player listed here.
+// on relayProviderID. Because an enrollment is admitted to the relay
+// before it is recorded, a relay asked for its table after this returns must
+// know every player listed here.
 func (s *Service) RelayHolds(relayProviderID string) []RelayHold {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

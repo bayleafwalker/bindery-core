@@ -41,6 +41,10 @@ When such a player's lease lapses, the place is given back and the match goes on
 while it still has its required number of ready players. Below that number, and
 for a player who had reported `ready`, a lapsed lease fails the match as before.
 
+The exception is an explicit `failed` report: it ends the match even from a player
+who was never ready. It needs the session's join credential, and whoever has that
+can report `ready` and then `failed` to the same effect.
+
 ## 2. A placement record that can be replayed
 
 `relay.Decision` has two new fields: `request`, and `exclusion` on every
@@ -85,6 +89,20 @@ choices behind it:
   refuses to start.
 - **A file lists the relays.** Scaling is an edit to it. Starting and stopping
   relay processes belongs to the deployment.
+
+## What changes without a fleet
+
+The in-process relay stays the default, and the HTTP contract is the same. These
+apply to every deployment of the external runtime:
+
+- The state file gets a neighbour, `<state>.controller`, which holds the control
+  plane's identity and its lock. The directory must allow it.
+- A second process on the same state file exits with status 2.
+- A relay's `/metrics` has one more line, `bindery_relay_allocations`.
+- A player who never reported `ready` no longer ends a running match by vanishing.
+- Releases run in the background, and expired leases converge without a request.
+- A relay is asked without the service lock. Two identical creations at once can
+  each reserve a place; one session is made and the other place is given back.
 
 ## What this does not decide
 

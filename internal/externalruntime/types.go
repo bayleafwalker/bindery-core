@@ -88,6 +88,9 @@ type PlacementIntent struct {
 // PlacementAllocator is the coordinator-owned seam between session creation
 // and the relay allocation authority. The client supplies only an intent;
 // allocation identity, endpoint, provider, and policy come from this seam.
+//
+// It is called without the service lock and may be called concurrently. It must
+// limit its own time: the client that asked for a session is waiting.
 type PlacementAllocator func(PlacementIntent) (PublicPlacement, error)
 
 // RelayAdmission carries one enrolled client to the relay that the session's
@@ -114,6 +117,9 @@ type RelayAdmission struct {
 // where a session will meet, and the admitter makes that relay willing to
 // carry the clients when they arrive. Without it a placement names a tunnel
 // that will reject every packet sent to it.
+//
+// It is called like PlacementAllocator. The admission may reach the relay after
+// the session has ended and been released; a further release then follows.
 type RelayAdmitter func(RelayAdmission) error
 
 // RelayRelease names an allocation the control plane will not use again: its

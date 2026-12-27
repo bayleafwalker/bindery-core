@@ -457,3 +457,82 @@ func TestAPlayerWhoNeverReadiedDoesNotEndTheMatch(t *testing.T) {
 		})
 	}
 }
+
+// Relays are asked without the service lock, so anything can happen to a
+// session meanwhile. Two identical requests make one session, and the place the
+// second one took is given back.
+func TestIdenticalCreationsAtOnceMakeOneSession(t *testing.T) {
+	r := newReleaseRig(t)
+	host := mustIdentity(t, r.service, "twice-host")
+	allocate, nested := r.service.placementAllocator, false
+	var inner CreateSessionResponse
+	r.service.placementAllocator = func(intent PlacementIntent) (PublicPlacement, error) {
+		if !nested {
+			nested = true
+			var err error
+			if inner, err = r.service.CreateSession(host.AccountToken, "twice", testSessionRequest()); err != nil {
+				t.Error(err)
+			}
+		}
+		return allocate(intent)
+	}
+	outer, err := r.service.CreateSession(host.AccountToken, "twice", testSessionRequest())
+	if err != nil || outer.PublicSession.SessionID != inner.PublicSession.SessionID {
+		t.Fatalf("sessions %q and %q, err = %v", outer.PublicSession.SessionID, inner.PublicSession.SessionID, err)
+	}
+	r.deliver()
+	if len(r.open) != 1 || !r.open[inner.PublicSession.Placement.RelayAllocationID] {
+		t.Fatalf("open allocations: %v", r.open)
+	}
+}
+
+// The session ends, and its relay is told, while a client is being admitted.
+// The admission opens the allocation again, so it must be closed again, also
+// when that second release is queued during the first.
+func TestASessionThatEndsDuringAnAdmissionLeavesNothingOpen(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("closing", false)
+	created := r.service.sessions[m.id]
+	created.ParticipantPolicy.MaximumPlayers = 3
+	guest := mustIdentity(t, r.service, "closing-late")
+	join, verifier, err := newCredential()
+	if err != nil {
+		t.Fatal(err)
+	}
+	created.joinVerifier = verifier
+	r.service.SetRelayAdmitter(func(a RelayAdmission) error {
+		if err := r.report(m.a, "fail-a", "failed"); err != nil {
+			t.Error(err)
+		}
+		r.deliver()
+		if r.open[a.RelayAllocationID] {
+			t.Error("the first release did not arrive")
+		}
+		r.open[a.RelayAllocationID] = true
+		return nil
+	})
+	request := EnrollmentRequest{ClientInstanceID: "closing-late", ClientClass: ClientPlayer, Adapter: AdapterRef{ID: "bindery.ra2-adapter", Version: "0.1.0"}, Compatibility: ClientHashes{GameHash: testHashA, ModHash: testHashA, MapHash: testHashB}}
+	if _, err := r.service.Enroll(guest.AccountToken, join, m.id, "closing-late", request); !hasCode(err, "SESSION_NOT_ADMITTING") {
+		t.Fatalf("error = %v", err)
+	}
+	r.expect(m, false, 2)
+}
+
+func TestAReleaseQueuedDuringItsOwnDeliveryIsDeliveredAgain(t *testing.T) {
+	r := newReleaseRig(t)
+	m := r.match("again", true)
+	mustReport(t, r.service, m.a, "fail-a", "failed")
+	calls := 0
+	r.service.SetRelayReleaser(func(context.Context, RelayRelease) error {
+		if calls++; calls == 1 {
+			r.service.mu.Lock()
+			r.service.abandonPlacementLocked(r.service.sessions[m.id].Placement, r.now)
+			r.service.mu.Unlock()
+		}
+		return nil
+	})
+	r.deliver()
+	if r.deliver(); calls != 2 {
+		t.Fatalf("%d deliveries, want 2", calls)
+	}
+}

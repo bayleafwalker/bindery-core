@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,9 +25,8 @@ import (
 type Spec struct {
 	RelayID string `json:"relay_id"`
 	Region  string `json:"region"`
-	// Endpoint is the UDP address clients are sent to. It identifies the relay
-	// in every placement, so two relays may not share one, and a relay's
-	// endpoint may not change while it carries sessions.
+	// Endpoint is the UDP address clients are sent to. It is what a placement
+	// records, so two relays may not share one.
 	Endpoint   string `json:"endpoint"`
 	ControlURL string `json:"control_url"`
 	// Draining asks for the relay to be emptied. It cannot be taken back: a
@@ -71,7 +72,8 @@ func ParseSpecs(encoded []byte) ([]Spec, error) {
 type Options struct {
 	ProviderID  string
 	Lease       time.Duration // how long an allocation may last
-	CallTimeout time.Duration // one control call; session creation waits for it
+	CallTimeout time.Duration // one control call
+	PlaceWithin time.Duration // choosing a relay for one session, all calls together
 	LossAfter   time.Duration // silence after which a relay's sessions fail
 	DrainWithin time.Duration // how long a drain may take
 	Headroom    int           // warn when fewer free places than this accept
@@ -101,6 +103,8 @@ type member struct {
 	spec     Spec
 	unlisted bool    // no longer in, or never in, the operator's list
 	control  Control // nil for a relay that sessions name and nobody lists
+	busy     bool    // a round with it is under way
+	polled   bool    // it has answered, or failed to, at least once
 	table    Table
 	reached  bool // the last call was answered
 	lost     bool
@@ -127,28 +131,46 @@ func (m *member) free() int { return max(0, m.table.MaxAllocations-len(m.table.A
 // Fleet is the control plane's view of its relays. The relays are the
 // authority: each owns its table, counts its own places and keeps forwarding
 // when the control plane is gone. The fleet holds no state that a restart
-// could lose; Reconcile rebuilds it from the relays and the sessions.
+// could lose; a round rebuilds it from the relays and the sessions.
 //
-// Call SetRelays and Reconcile from one goroutine. The other methods may be
+// Call SetRelays and StartRound (or Reconcile) from one goroutine. The other methods may be
 // called from any, at any time.
 type Fleet struct {
 	options Options
 	dial    func(Spec) Control
 	wake    chan struct{}
 
-	mu       sync.Mutex
-	members  map[string]*member // by endpoint
+	mu      sync.Mutex
+	members map[string]*member // by relay id
+	// routes finds the relay behind the endpoint a placement recorded. It keeps
+	// the endpoints a relay had before a correction of the list, until another
+	// relay is listed there.
+	routes   map[string]*member
+	placing  map[claim]time.Time // places held for sessions not seen recorded yet
 	digest   string
 	starving bool
 }
 
+// claim is one allocation on one relay. Both parts matter: a placement retried
+// after a lost answer leaves the same allocation id on a relay the session does
+// not use.
+type claim struct {
+	on           *member
+	allocationID string
+}
+
+// placingFor is how long a place is held for a session that never appears. It
+// only has to outlast a creation.
+const placingFor = 30 * time.Second
+
 func New(options Options, dial func(Spec) Control) *Fleet {
-	return &Fleet{options: options, dial: dial, wake: make(chan struct{}, 1), members: make(map[string]*member)}
+	return &Fleet{options: options, dial: dial, wake: make(chan struct{}, 1), members: map[string]*member{}, routes: map[string]*member{}, placing: map[claim]time.Time{}}
 }
 
 // SetRelays replaces the relay list. Adding a relay adds capacity from its
 // first answered poll. A relay taken off the list is drained and forgotten once
-// it holds nothing.
+// it holds nothing. A relay is its relay id: its addresses can be corrected, and
+// sessions placed at the former endpoint stay its own.
 func (f *Fleet) SetRelays(specs []Spec) {
 	encoded, _ := json.Marshal(specs)
 	digest := sha256.Sum256(encoded)
@@ -157,17 +179,21 @@ func (f *Fleet) SetRelays(specs []Spec) {
 	f.digest = "sha256:" + hex.EncodeToString(digest[:])
 	listed := map[string]bool{}
 	for _, spec := range specs {
-		listed[spec.Endpoint] = true
-		existing, ok := f.members[spec.Endpoint]
-		if ok && existing.control != nil && existing.spec.ControlURL == spec.ControlURL && existing.spec.RelayID == spec.RelayID {
-			existing.spec = spec
-			continue
+		listed[spec.RelayID] = true
+		m := f.members[spec.RelayID]
+		if m == nil {
+			m = &member{}
+			f.members[spec.RelayID] = m
 		}
-		f.members[spec.Endpoint] = &member{spec: spec, control: f.dial(spec), lastSeen: f.options.Clock()}
+		if m.control == nil || m.spec.ControlURL != spec.ControlURL {
+			m.control, m.reached, m.lost, m.misses, m.lastSeen = f.dial(spec), false, false, 0, f.options.Clock()
+		}
+		m.spec = spec
+		f.routes[spec.Endpoint] = m
 	}
-	for endpoint, existing := range f.members {
-		if existing.unlisted = !listed[endpoint]; existing.unlisted {
-			existing.spec.Draining = true
+	for id, m := range f.members {
+		if m.unlisted = !listed[id]; m.unlisted {
+			m.spec.Draining = true
 		}
 	}
 }
@@ -182,7 +208,12 @@ type Placed struct {
 // Allocate chooses a relay and holds a place on it. The relay has the last
 // word: when it refuses or does not answer, the choice is made again with that
 // known, so the returned decision explains the relay that was really used.
+//
+// PlaceWithin limits all of it. A relay that does not answer may not be the
+// only one, so the first silence has every other candidate asked at once.
 func (f *Fleet) Allocate(allocationID string, request relay.PlacementRequest) (Placed, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), f.options.PlaceWithin)
+	defer cancel()
 	for {
 		f.mu.Lock()
 		candidates := make([]relay.Candidate, 0, len(f.members))
@@ -196,41 +227,72 @@ func (f *Fleet) Allocate(allocationID string, request relay.PlacementRequest) (P
 				RemainingEgressBytesPS: member.free() * member.table.BytesPerSecond,
 			})
 		}
-		slices.SortFunc(candidates, func(a, b relay.Candidate) int { return bytes.Compare([]byte(a.RelayID), []byte(b.RelayID)) })
+		slices.SortFunc(candidates, func(a, b relay.Candidate) int { return strings.Compare(a.RelayID, b.RelayID) })
 		decision, err := relay.ChoosePlacement(request, candidates)
 		if err != nil {
 			f.mu.Unlock()
 			return Placed{Decision: decision}, err
 		}
-		var chosen *member
-		for _, member := range f.members {
-			if !member.unlisted && member.spec.RelayID == decision.RelayID {
-				chosen = member
-			}
-		}
-		control, digest := chosen.control, f.digest
+		chosen := f.members[decision.RelayID]
+		control, digest, place := chosen.control, f.digest, claim{chosen, allocationID}
+		f.placing[place] = f.options.Clock()
 		f.mu.Unlock()
 
-		err = f.call(func(ctx context.Context) error { return control.Reserve(ctx, allocationID, f.options.Lease) })
+		err = f.call(ctx, func(ctx context.Context) error { return control.Reserve(ctx, allocationID, f.options.Lease) })
 
-		// Every failure leaves the chosen relay ineligible, so this ends.
 		f.mu.Lock()
-		switch {
-		case err == nil:
+		if err == nil {
 			chosen.hold(allocationID)
+			endpoint := chosen.spec.Endpoint
 			f.mu.Unlock()
-			return Placed{Decision: decision, Endpoint: chosen.spec.Endpoint, ConfigDigest: digest}, nil
+			return Placed{Decision: decision, Endpoint: endpoint, ConfigDigest: digest}, nil
+		}
+		delete(f.placing, place)
+		silent := false
+		switch {
 		case errors.Is(err, relay.ErrAtCapacity):
 			chosen.table.MaxAllocations = 0
 		case errors.Is(err, relay.ErrNotAccepting):
 			chosen.table.State = relay.Draining
 		default:
-			// It may hold the place or not. Reconcile closes it if it does.
+			// It may hold the place or not. A round closes it if it does.
 			chosen.reached = false
+			silent = !isRefusal(err)
 		}
 		f.mu.Unlock()
 		f.options.Logger.Warn("relay refused a placement", "relay_id", decision.RelayID, "allocation_id", allocationID, "error", err)
+		if ctx.Err() != nil {
+			return Placed{Decision: decision}, fmt.Errorf("no relay answered in time: %w", relay.ErrRelayUnavailable)
+		}
+		if silent {
+			f.probe(ctx)
+		}
 	}
+}
+
+// probe asks every relay that could take a session whether it still answers.
+func (f *Fleet) probe(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, f.options.CallTimeout/2)
+	defer cancel()
+	var group sync.WaitGroup
+	f.mu.Lock()
+	for _, m := range f.members {
+		if m.state() != relay.Accepting {
+			continue
+		}
+		control, relayID := m.control, m.spec.RelayID
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if _, err := f.poll(ctx, control, relayID); err != nil {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				m.reached = m.reached && m.control != control
+			}
+		}()
+	}
+	f.mu.Unlock()
+	group.Wait()
 }
 
 func (m *member) hold(allocationID string) {
@@ -244,19 +306,19 @@ func (m *member) hold(allocationID string) {
 // Admit hands a client's transport key to the relay its session was placed on.
 func (f *Fleet) Admit(endpoint, allocationID, clientID string, key []byte) error {
 	f.mu.Lock()
-	member, ok := f.members[endpoint]
+	member, ok := f.routes[endpoint]
 	if !ok || member.control == nil || !member.reached {
 		f.mu.Unlock()
 		return relay.ErrRelayUnavailable // known already; do not make the caller wait for it
 	}
 	control := member.control
 	f.mu.Unlock()
-	err := f.call(func(ctx context.Context) error {
+	err := f.call(context.Background(), func(ctx context.Context) error {
 		return control.Admit(ctx, allocationID, clientID, key, f.options.Lease)
 	})
 	if err != nil && !isRefusal(err) {
 		f.mu.Lock()
-		member.reached = false
+		member.reached = member.reached && member.control != control
 		f.mu.Unlock()
 	}
 	return err
@@ -266,16 +328,23 @@ func isRefusal(err error) bool {
 	return errors.Is(err, relay.ErrAtCapacity) || errors.Is(err, relay.ErrNotAccepting) || errors.Is(err, errRejected)
 }
 
-func (f *Fleet) call(do func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), f.options.CallTimeout)
+func (f *Fleet) call(ctx context.Context, do func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, f.options.CallTimeout)
 	defer cancel()
 	return do(ctx)
 }
 
-// Release asks for a reconciliation soon. The session is already over, so
-// Reconcile will find its allocation unclaimed and close it; there is nothing
-// to remember, and nothing to lose if this process stops here.
-func (f *Fleet) Release() {
+// Release asks for a round soon. The session is already over, so the round will
+// find its allocation unclaimed and close it; there is nothing to remember, and
+// nothing to lose if this process stops here.
+func (f *Fleet) Release(allocationID string) {
+	f.mu.Lock()
+	for place := range f.placing {
+		if place.allocationID == allocationID {
+			delete(f.placing, place)
+		}
+	}
+	f.mu.Unlock()
 	select {
 	case f.wake <- struct{}{}:
 	default:
@@ -285,103 +354,169 @@ func (f *Fleet) Release() {
 // Woken delivers after a Release.
 func (f *Fleet) Woken() <-chan struct{} { return f.wake }
 
-// Reconcile makes the relays and the sessions agree: it fails sessions whose
-// relay cannot carry them any more, closes allocations no session claims, and
-// orders drains.
-//
-// The claims are read on both sides of the tables. A claim from before must be
-// in the table, or the relay lost it. An allocation in the table must be
-// claimed after, or nobody owns it; a session being created meanwhile holds
-// the service lock until it is recorded, so its claim is seen.
+// Reconcile runs a round with every relay and waits for all of them.
 func (f *Fleet) Reconcile(sessions Sessions) error {
+	return f.StartRound(sessions)()
+}
+
+// StartRound begins to make the relays and the sessions agree: a round fails
+// sessions whose relay cannot carry them any more, closes allocations no
+// session claims, and orders drains. The returned function waits for the end.
+//
+// Every relay has its own round, of at most three calls, and no round waits for
+// another: a slow relay delays only what concerns itself. One still busy with
+// its last round is left out.
+func (f *Fleet) StartRound(sessions Sessions) func() error {
 	before := sessions.RelayHolds(f.options.ProviderID)
-	f.adopt(before)
-
 	f.mu.Lock()
-	polled := make([]*member, 0, len(f.members))
-	for _, member := range f.members {
-		polled = append(polled, member)
-	}
-	f.mu.Unlock()
-	tables := make([]Table, len(polled))
-	failures := make([]error, len(polled))
-	var group sync.WaitGroup
-	for i, member := range polled {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			tables[i], failures[i] = f.poll(member)
-		}()
-	}
-	group.Wait()
-
-	after := sessions.RelayHolds(f.options.ProviderID)
-	// By endpoint too: a placement retried after a lost answer leaves the same
-	// allocation id on a relay the session does not use.
-	claimed := make(map[claim]bool, len(after))
-	for _, hold := range after {
-		claimed[claim{hold.Endpoint, hold.AllocationID}] = true
-	}
-	reasons := map[string]string{}
-	for i, member := range polled {
-		f.record(member, tables[i], failures[i])
-		f.judge(member, tables[i], failures[i], before, after, reasons)
-	}
-	failed, err := sessions.FailSessionsOnAllocations(reasons)
-	if err != nil {
-		return fmt.Errorf("fail sessions of lost relays: %w", err)
-	}
-	for _, sessionID := range failed {
-		f.options.Logger.Warn("session failed: its relay cannot carry it", "session_id", sessionID)
-	}
-	for i, member := range polled {
-		if failures[i] != nil {
-			continue
+	f.adopt(before)
+	f.settle(before)
+	var idle []*member
+	for _, m := range f.members {
+		if !m.busy {
+			m.busy = true
+			idle = append(idle, m)
 		}
+	}
+	f.watchHeadroom()
+	f.mu.Unlock()
+
+	var group sync.WaitGroup
+	failures := make([]error, len(idle))
+	for i, m := range idle {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			f.order(member, tables[i], claimed)
+			failures[i] = f.round(m, sessions, before)
+			f.mu.Lock()
+			m.busy = false
+			f.mu.Unlock()
 		}()
 	}
-	group.Wait()
-	f.forget(after)
-	f.watchHeadroom()
-	return nil
+	return func() error {
+		group.Wait()
+		return errors.Join(failures...)
+	}
 }
 
 // adopt gives every endpoint that sessions name a member. After a restart with
 // a changed list such a relay cannot be asked anything, but its sessions must
 // still end like those of any relay that stopped answering.
 func (f *Fleet) adopt(holds []externalruntime.RelayHold) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	for _, hold := range holds {
-		if _, ok := f.members[hold.Endpoint]; !ok {
-			f.members[hold.Endpoint] = &member{spec: Spec{RelayID: "unlisted@" + hold.Endpoint, Endpoint: hold.Endpoint, Draining: true}, unlisted: true, lastSeen: f.options.Clock()}
+		if f.routes[hold.Endpoint] == nil {
+			m := &member{spec: Spec{RelayID: "unlisted@" + hold.Endpoint, Endpoint: hold.Endpoint, Draining: true}, unlisted: true, lastSeen: f.options.Clock()}
+			f.members[m.spec.RelayID], f.routes[hold.Endpoint] = m, m
 		}
 	}
 }
 
-func (f *Fleet) poll(m *member) (Table, error) {
-	if m.control == nil {
+// settle drops what is no longer needed: held places whose session is recorded
+// or never came, and relays that are off the list and carry nothing.
+func (f *Fleet) settle(holds []externalruntime.RelayHold) {
+	used := map[*member]bool{}
+	for _, hold := range holds {
+		on := f.routes[hold.Endpoint]
+		used[on] = true
+		delete(f.placing, claim{on, hold.AllocationID})
+	}
+	for place, since := range f.placing {
+		if f.options.Clock().Sub(since) > placingFor {
+			delete(f.placing, place)
+			continue
+		}
+		used[place.on] = true
+	}
+	for id, m := range f.members {
+		if m.unlisted && !m.busy && !used[m] && (m.lost || m.control == nil || (m.reached && len(m.table.Allocations) == 0)) {
+			delete(f.members, id)
+			for endpoint, on := range f.routes {
+				if on == m {
+					delete(f.routes, endpoint)
+				}
+			}
+			f.options.Logger.Info("relay forgotten", "relay_id", id)
+		}
+	}
+}
+
+// round is one relay's part of StartRound.
+//
+// The claims are read on both sides of the table. A claim from before must be
+// in the table, or the relay lost it. An allocation in the table must be
+// claimed after, or nobody owns it; a session still being created is not
+// recorded, so its place is looked up in placing, and that before the claims,
+// because it stays there until its claim has been seen.
+func (f *Fleet) round(m *member, sessions Sessions, before []externalruntime.RelayHold) error {
+	f.mu.Lock()
+	control, relayID := m.control, m.spec.RelayID
+	f.mu.Unlock()
+	table, failure := f.poll(context.Background(), control, relayID)
+
+	f.mu.Lock()
+	if m.control != control {
+		f.mu.Unlock()
+		return nil // its address was corrected meanwhile; this answer is not its own
+	}
+	f.record(m, table, failure)
+	lost, drain := m.lost, m.spec.Draining && table.State == relay.Accepting
+	claimed := map[string]bool{}
+	for place := range f.placing {
+		if place.on == m {
+			claimed[place.allocationID] = true
+		}
+	}
+	f.mu.Unlock()
+
+	after := f.on(m, sessions.RelayHolds(f.options.ProviderID))
+	for _, hold := range after {
+		claimed[hold.AllocationID] = true
+	}
+	failed, err := sessions.FailSessionsOnAllocations(verdicts(lost, table, failure, f.on(m, before), after))
+	if err != nil {
+		return fmt.Errorf("fail sessions of relay %s: %w", relayID, err)
+	}
+	for _, sessionID := range failed {
+		f.options.Logger.Warn("session failed: its relay cannot carry it", "relay_id", relayID, "session_id", sessionID)
+	}
+	if failure == nil {
+		f.order(m, control, drain, table, claimed)
+	}
+	return nil
+}
+
+func (f *Fleet) on(m *member, holds []externalruntime.RelayHold) []externalruntime.RelayHold {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var own []externalruntime.RelayHold
+	for _, hold := range holds {
+		if f.routes[hold.Endpoint] == m {
+			own = append(own, hold)
+		}
+	}
+	return own
+}
+
+func (f *Fleet) poll(ctx context.Context, control Control, relayID string) (table Table, err error) {
+	if control == nil {
 		return Table{}, errors.New("relay is not listed")
 	}
-	var table Table
-	err := f.call(func(ctx context.Context) (err error) {
-		table, err = m.control.Table(ctx)
+	err = f.call(ctx, func(ctx context.Context) error {
+		table, err = control.Table(ctx)
 		return err
 	})
-	if err == nil && table.RelayID != m.spec.RelayID {
-		err = fmt.Errorf("control address answers as relay %q", table.RelayID)
+	if err == nil {
+		err = table.check(relayID)
 	}
-	return table, err
+	if err != nil {
+		return Table{}, err
+	}
+	return table, nil
 }
 
 func (f *Fleet) record(m *member, table Table, failure error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	now := f.options.Clock()
+	m.polled = true
 	if failure == nil {
 		m.table, m.reached, m.lost, m.lastSeen, m.misses = table, true, false, now, 0
 	} else {
@@ -395,34 +530,27 @@ func (f *Fleet) record(m *member, table Table, failure error) {
 	}
 }
 
-func (f *Fleet) judge(m *member, table Table, failure error, before, after []externalruntime.RelayHold, reasons map[string]string) {
-	f.mu.Lock()
-	lost := m.lost
-	f.mu.Unlock()
+// verdicts gives the reason to fail each session, by allocation.
+func verdicts(lost bool, table Table, failure error, before, after []externalruntime.RelayHold) map[string]string {
+	reasons := map[string]string{}
 	reason := ""
 	switch {
 	case lost:
 		reason = ReasonRelayLost
-	case failure == nil && table.State == relay.Failed && table.Failure == relay.DrainDeadlineExceeded:
+	case failure != nil:
+		return nil
+	case table.State == relay.Failed && table.Failure == relay.DrainDeadlineExceeded:
 		reason = ReasonDrainDeadline
-	case failure == nil && table.State == relay.Failed:
+	case table.State == relay.Failed:
 		reason = ReasonRelayFailed
 	}
 	if reason != "" {
 		for _, hold := range after {
-			if hold.Endpoint == m.spec.Endpoint {
-				reasons[hold.AllocationID] = reason
-			}
+			reasons[hold.AllocationID] = reason
 		}
-		return
-	}
-	if failure != nil {
-		return
+		return reasons
 	}
 	for _, hold := range before {
-		if hold.Endpoint != m.spec.Endpoint {
-			continue
-		}
 		known := table.Allocations[hold.AllocationID]
 		for _, player := range hold.Players {
 			if !slices.Contains(known, player) {
@@ -430,63 +558,46 @@ func (f *Fleet) judge(m *member, table Table, failure error, before, after []ext
 			}
 		}
 	}
+	return reasons
 }
 
-type claim struct{ endpoint, allocationID string }
-
-func (f *Fleet) order(m *member, table Table, claimed map[claim]bool) {
-	f.mu.Lock()
-	drain := m.spec.Draining && table.State == relay.Accepting
-	f.mu.Unlock()
+func (f *Fleet) order(m *member, control Control, drain bool, table Table, claimed map[string]bool) {
 	if drain {
-		if err := f.call(func(ctx context.Context) error { return m.control.Drain(ctx, f.options.DrainWithin) }); err != nil {
-			f.options.Logger.Warn("relay drain order failed", "relay_id", m.spec.RelayID, "error", err)
+		if err := f.call(context.Background(), func(ctx context.Context) error { return control.Drain(ctx, f.options.DrainWithin) }); err != nil {
+			f.options.Logger.Warn("relay drain order failed", "relay_id", table.RelayID, "error", err)
 			return
 		}
 	}
+	var unclaimed []string
 	for allocationID := range table.Allocations {
-		if claimed[claim{m.spec.Endpoint, allocationID}] {
-			continue
+		if !claimed[allocationID] && len(unclaimed) < maxCloses {
+			unclaimed = append(unclaimed, allocationID)
 		}
-		if err := f.call(func(ctx context.Context) error { return m.control.Close(ctx, allocationID) }); err != nil {
-			f.options.Logger.Warn("relay allocation could not be closed", "relay_id", m.spec.RelayID, "allocation_id", allocationID, "error", err)
-			return // the next round finds it again
-		}
-		f.mu.Lock()
-		if _, held := m.table.Allocations[allocationID]; held {
-			allocations := make(map[string][]string, len(m.table.Allocations))
-			for id, clients := range m.table.Allocations {
-				if id != allocationID {
-					allocations[id] = clients
-				}
-			}
-			m.table.Allocations = allocations
-		}
-		f.mu.Unlock()
-		f.options.Logger.Info("relay allocation closed", "relay_id", m.spec.RelayID, "allocation_id", allocationID)
 	}
-}
-
-// forget drops relays that are off the list and carry nothing.
-func (f *Fleet) forget(holds []externalruntime.RelayHold) {
+	if len(unclaimed) == 0 {
+		return
+	}
+	if err := f.call(context.Background(), func(ctx context.Context) error { return control.Close(ctx, unclaimed) }); err != nil {
+		f.options.Logger.Warn("relay allocations could not be closed", "relay_id", table.RelayID, "allocations", len(unclaimed), "error", err)
+		return // the next round finds them again
+	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	used := map[string]bool{}
-	for _, hold := range holds {
-		used[hold.Endpoint] = true
+	m.table.Allocations = maps.Clone(m.table.Allocations) // the caller's table shares it
+	for _, allocationID := range unclaimed {
+		delete(m.table.Allocations, allocationID)
 	}
-	for endpoint, member := range f.members {
-		if member.unlisted && !used[endpoint] && (member.lost || member.control == nil || (member.reached && len(member.table.Allocations) == 0)) {
-			delete(f.members, endpoint)
-			f.options.Logger.Info("relay forgotten", "relay_id", member.spec.RelayID)
-		}
-	}
+	f.mu.Unlock()
+	f.options.Logger.Info("relay allocations closed", "relay_id", table.RelayID, "allocation_ids", unclaimed)
 }
 
 // Free counts the places new sessions can take now.
 func (f *Fleet) Free() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.free()
+}
+
+func (f *Fleet) free() int {
 	free := 0
 	for _, member := range f.members {
 		if member.state() == relay.Accepting {
@@ -497,15 +608,20 @@ func (f *Fleet) Free() int {
 }
 
 func (f *Fleet) watchHeadroom() {
-	free := f.Free()
-	f.mu.Lock()
-	changed := f.starving != (free < f.options.Headroom)
-	f.starving = free < f.options.Headroom
-	starving := f.starving
-	f.mu.Unlock()
-	if changed && starving {
+	for _, m := range f.members {
+		if !m.polled {
+			return // not known yet
+		}
+	}
+	free := f.free()
+	starving := free < f.options.Headroom
+	if starving == f.starving {
+		return
+	}
+	f.starving = starving
+	if starving {
 		f.options.Logger.Warn("relay fleet is short of places: add a relay", "free", free, "headroom", f.options.Headroom)
-	} else if changed {
+	} else {
 		f.options.Logger.Info("relay fleet has headroom again", "free", free, "headroom", f.options.Headroom)
 	}
 }

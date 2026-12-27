@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"time"
 
@@ -37,20 +36,19 @@ func newServedFleet(config allocatorConfig, identity string, logger *slog.Logger
 	seconds := func(name string, fallback int) time.Duration {
 		return time.Duration(envInt(name, fallback)) * time.Second
 	}
-	// No proxy from the environment: the channel carries transport keys.
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, ForceAttemptHTTP2: true, IdleConnTimeout: time.Minute}}
 	fleet := &servedFleet{
 		Fleet: relayfleet.New(relayfleet.Options{
 			ProviderID:  binderyNativeProviderID,
 			Lease:       seconds("BINDERY_RELAY_LEASE_SECONDS", 86400),
 			CallTimeout: time.Second,
+			PlaceWithin: 3 * time.Second,
 			LossAfter:   seconds("BINDERY_RELAY_LOSS_SECONDS", 10),
 			DrainWithin: seconds("BINDERY_RELAY_DRAIN_SECONDS", 3600),
 			Headroom:    envInt("BINDERY_RELAY_HEADROOM", 1),
 			Clock:       time.Now,
 			Logger:      logger,
 		}, func(spec relayfleet.Spec) relayfleet.Control {
-			return relayfleet.Dial(spec.ControlURL, identity, client)
+			return relayfleet.Dial(spec.ControlURL, identity, relayfleet.NewHTTPClient(tlsConfig))
 		}),
 		config:   config,
 		logger:   logger,
@@ -126,19 +124,18 @@ func (f *servedFleet) admitter() externalruntime.RelayAdmitter {
 }
 
 func (f *servedFleet) releaser() externalruntime.RelayReleaser {
-	return func(context.Context, externalruntime.RelayRelease) error {
-		f.Release()
+	return func(_ context.Context, release externalruntime.RelayRelease) error {
+		f.Release(release.RelayAllocationID)
 		return nil
 	}
 }
 
-func (f *servedFleet) reconcile(service *externalruntime.Service) {
+// startRound begins a round with every relay and returns how to wait for it.
+func (f *servedFleet) startRound(service *externalruntime.Service) func() error {
 	if err := f.readList(); err != nil {
 		f.logger.Error("relay list not applied; the previous one stays", "error", err)
 	}
-	if err := f.Reconcile(service); err != nil {
-		f.logger.Error("relay reconciliation failed", "error", err)
-	}
+	return f.StartRound(service)
 }
 
 func (f *servedFleet) run(service *externalruntime.Service) {
@@ -148,6 +145,14 @@ func (f *servedFleet) run(service *externalruntime.Service) {
 		case <-ticker.C:
 		case <-f.Woken():
 		}
-		f.reconcile(service)
+		wait := f.startRound(service)
+		// A relay that is slow to finish must not hold up the next round.
+		go f.logRound(wait)
+	}
+}
+
+func (f *servedFleet) logRound(wait func() error) {
+	if err := wait(); err != nil {
+		f.logger.Error("relay reconciliation failed", "error", err)
 	}
 }

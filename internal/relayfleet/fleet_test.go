@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ type world struct {
 	identity string
 	next     int
 	fault    func(path string) netFault
+	arrive   func(r *http.Request) error // before a call reaches its relay
 }
 
 type netFault int
@@ -115,7 +117,7 @@ func (w *world) setDraining(id string) {
 // startControl starts, or restarts, the control plane from its state file.
 func (w *world) startControl() {
 	w.t.Helper()
-	w.fleet = New(Options{ProviderID: provider, Lease: 24 * time.Hour, CallTimeout: time.Second, LossAfter: lossAfter, DrainWithin: drainTime, Clock: w.clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+	w.fleet = New(Options{ProviderID: provider, Lease: 24 * time.Hour, CallTimeout: time.Second, PlaceWithin: 3 * time.Second, LossAfter: lossAfter, DrainWithin: drainTime, Clock: w.clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		func(spec Spec) Control { return Dial(spec.ControlURL, w.identity, &http.Client{Transport: w}) })
 	w.fleet.SetRelays(slices.Clone(w.specs))
 	store, err := externalruntime.NewFileStateStore(w.state)
@@ -124,8 +126,10 @@ func (w *world) startControl() {
 	}
 	fleet := w.fleet
 	w.service, err = externalruntime.OpenPersistentService(func(intent externalruntime.PlacementIntent) (externalruntime.PublicPlacement, error) {
+		w.mu.Lock()
 		w.next++
 		allocationID := fmt.Sprintf("0198c2c3-4d5e-7f60-8123-%012x", w.next)
+		w.mu.Unlock()
 		placed, err := fleet.Allocate(allocationID, relay.PlacementRequest{AllowedRegions: intent.AllowedRegions})
 		if err != nil {
 			return externalruntime.PublicPlacement{}, err
@@ -139,11 +143,19 @@ func (w *world) startControl() {
 	w.service.SetRelayAdmitter(func(a externalruntime.RelayAdmission) error {
 		return fleet.Admit(a.RelayEndpoint, a.RelayAllocationID, a.ClientID, a.TransportKey)
 	})
-	w.service.SetRelayReleaser(func(context.Context, externalruntime.RelayRelease) error { fleet.Release(); return nil })
+	w.service.SetRelayReleaser(func(_ context.Context, r externalruntime.RelayRelease) error {
+		fleet.Release(r.RelayAllocationID)
+		return nil
+	})
 }
 
 // RoundTrip is the simulated network.
 func (w *world) RoundTrip(r *http.Request) (*http.Response, error) {
+	if w.arrive != nil {
+		if err := w.arrive(r); err != nil {
+			return nil, err
+		}
+	}
 	target := w.relays[r.URL.Host]
 	if target.down || target.cut {
 		return nil, errors.New("no answer")
@@ -674,6 +686,171 @@ func TestAMatchThatBeginsDuringReconciliationIsKept(t *testing.T) {
 	w.rounds(2)
 	w.expect(early, externalruntime.SessionRunning, "")
 	w.expect(late, externalruntime.SessionRunning, "")
+}
+
+// One relay never finishes its round. Another one's death is noticed in the
+// usual time, and its place is not missed by new sessions.
+func TestASlowRelayDelaysOnlyItself(t *testing.T) {
+	w := newWorld(t, 3, 4)
+	first, second := w.running("first"), w.running("second")
+	stuck, leave := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w.arrive = func(r *http.Request) error {
+		if r.URL.Host == first.relayID {
+			once.Do(func() { close(stuck) })
+			<-leave
+		}
+		return nil
+	}
+	wait := w.fleet.StartRound(w.service)
+	<-stuck
+	for busy := 3; busy > 1; runtime.Gosched() { // the others finish this round
+		busy = 0
+		w.fleet.mu.Lock()
+		for _, m := range w.fleet.members {
+			if m.busy {
+				busy++
+			}
+		}
+		w.fleet.mu.Unlock()
+	}
+	w.relays[second.relayID].down = true
+	for range 4 {
+		w.advance(round)
+		w.reconcile() // the stuck relay is left out of these
+	}
+	w.expect(second, externalruntime.SessionFailed, ReasonRelayLost)
+	w.expect(first, externalruntime.SessionRunning, "")
+	close(leave)
+	if err := wait(); err != nil {
+		t.Fatal(err)
+	}
+	w.rounds(1)
+	w.expect(first, externalruntime.SessionRunning, "")
+}
+
+// However much a relay says it holds, one round makes one bounded close.
+func TestUnclaimedAllocationsAreClosedInBoundedCalls(t *testing.T) {
+	w := newWorld(t, 1, MaxAllocations)
+	control := w.fleet.dial(w.specs[0])
+	for i := range 2*maxCloses + 1 {
+		if err := control.Reserve(context.Background(), fmt.Sprintf("0198c2c3-4d5e-7f60-8124-%012x", i), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	w.arrive = func(*http.Request) error { calls++; return nil }
+	for _, left := range []int{maxCloses + 1, 1, 0} {
+		calls = 0
+		w.reconcile()
+		if got := len(w.held("relay-1")); got != left || calls != 2 {
+			t.Fatalf("%d allocations left after %d calls, want %d after 2", got, calls, left)
+		}
+	}
+}
+
+// Ten relays with the most room do not answer. The session still goes to the
+// one that does, within the limit, and nobody else waits for the service.
+func TestSilentRelaysDoNotHoldCreationOrTheService(t *testing.T) {
+	w := newWorld(t, 11, 8)
+	m := w.running("playing")
+	last := m.relayID
+	w.running("elsewhere") // so that the live one is not the emptiest
+	var silent sync.Mutex
+	asked := 0
+	w.arrive = func(r *http.Request) error {
+		if r.URL.Host == last {
+			return nil
+		}
+		silent.Lock()
+		if asked++; asked == 1 {
+			free := make(chan error, 1)
+			go func() { _, err := w.service.GetSession(m.id); free <- err }()
+			select {
+			case <-free:
+			case <-r.Context().Done():
+				t.Error("the service is locked while a relay is asked")
+			}
+		}
+		silent.Unlock()
+		<-r.Context().Done()
+		return r.Context().Err()
+	}
+	started := time.Now()
+	created, err := w.create("new")
+	if err != nil || created.relayID != last {
+		t.Fatalf("created = %+v, err = %v", created, err)
+	}
+	if took := time.Since(started); took > w.fleet.options.PlaceWithin {
+		t.Fatalf("creation took %s", took)
+	}
+	silent.Lock()
+	defer silent.Unlock()
+	if asked != 10 { // one reservation, then the other nine at once
+		t.Fatalf("%d calls to silent relays", asked)
+	}
+}
+
+// Every relay answers a question and none takes the session.
+func TestCreationHasOneTimeLimit(t *testing.T) {
+	w := newWorld(t, 4, 8)
+	w.fleet.options.CallTimeout, w.fleet.options.PlaceWithin = 100*time.Millisecond, 150*time.Millisecond
+	reserves := 0
+	w.arrive = func(r *http.Request) error {
+		if r.Method == http.MethodPut {
+			reserves++
+			<-r.Context().Done()
+		}
+		return r.Context().Err()
+	}
+	if _, err := w.create("new"); err == nil || reserves != 2 {
+		t.Fatalf("err = %v after %d attempts, want a failure after the 2 that fit", err, reserves)
+	}
+}
+
+// A place reserved for a session that is not recorded yet belongs to somebody,
+// but not for ever.
+func TestAPlaceIsHeldWhileItsSessionIsBeingCreated(t *testing.T) {
+	w := newWorld(t, 1, 4)
+	if _, err := w.fleet.Allocate("0198c2c3-4d5e-7f60-8123-000000000099", relay.PlacementRequest{AllowedRegions: []string{"eu-north"}}); err != nil {
+		t.Fatal(err)
+	}
+	w.rounds(2)
+	if len(w.held("relay-1")) != 1 {
+		t.Fatal("the place of a session being created was closed")
+	}
+	w.advance(placingFor)
+	w.reconcile()
+	if len(w.held("relay-1")) != 0 {
+		t.Fatal("a place nobody came for is still held")
+	}
+}
+
+// A wrong endpoint in the list is corrected without draining the relay and
+// without ending what was placed there before.
+func TestAnEndpointCanBeCorrected(t *testing.T) {
+	w := newWorld(t, 1, 4)
+	before := w.running("before")
+	half, err := w.create("half")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.join(half); err != nil {
+		t.Fatal(err)
+	}
+	w.specs[0].Endpoint = "127.0.0.1:41999"
+	w.fleet.SetRelays(slices.Clone(w.specs))
+	w.rounds(4)
+	if state := w.relays["relay-1"].service.State(); state != relay.Accepting {
+		t.Fatalf("relay is %s", state)
+	}
+	w.expect(before, externalruntime.SessionRunning, "")
+	if err := w.join(half); err != nil {
+		t.Fatalf("second player of a session at the former endpoint: %v", err)
+	}
+	if after := w.running("after"); after.endpoint != w.specs[0].Endpoint {
+		t.Fatalf("placed at %s", after.endpoint)
+	}
 }
 
 // Many clients at once while reconciliation runs without pause. Nothing is

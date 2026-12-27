@@ -44,6 +44,9 @@ type Config struct {
 	// MaxAllocations bounds how many sessions the relay carries at once. Zero
 	// means no bound, which is what a relay outside a fleet has.
 	MaxAllocations int
+	// MaxClients bounds the clients AdmitClient takes, over all allocations.
+	// Zero means no bound.
+	MaxClients int
 }
 
 func (c Config) withDefaults() Config {
@@ -341,6 +344,15 @@ func (r *Relay) AdmitClient(allocationID, clientID string, key []byte, leaseUnti
 	if !ok || (r.state != Accepting && r.state != Draining) {
 		if err := r.roomLocked(); err != nil {
 			return err
+		}
+	}
+	if r.config.MaxClients > 0 && (!ok || existing.clients[clientID] == nil) {
+		clients := 0
+		for _, allocation := range r.allocations {
+			clients += len(allocation.clients)
+		}
+		if clients >= r.config.MaxClients {
+			return ErrAtCapacity
 		}
 	}
 	admitted, err := r.newClientLocked(clientID, key)
