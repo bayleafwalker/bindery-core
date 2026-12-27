@@ -12,7 +12,8 @@ import (
 
 // resolvePlacement is the mechanical implementation beneath the
 // coordinator-frozen allocator seam. The request carries intent only; the
-// allocator owns the public allocation identity and endpoint.
+// allocator owns the public allocation identity and endpoint. A placement
+// returned with an error was allocated and is unusable; the caller gives it back.
 func resolvePlacement(allocator PlacementAllocator, intent PlacementIntent, sessionID string, now time.Time) (*PublicPlacement, error) {
 	if allocator == nil {
 		return nil, nil
@@ -21,16 +22,16 @@ func resolvePlacement(allocator PlacementAllocator, intent PlacementIntent, sess
 	if err != nil {
 		return nil, err
 	}
+	placement.SessionID = sessionID
 	placementID, err := newUUIDv7(now)
 	if err != nil {
-		return nil, err
+		return &placement, err
 	}
 	placement.SchemaVersion = SchemaVersion
 	placement.PlacementID = placementID
-	placement.SessionID = sessionID
 	placement.CreatedAt = now
 	if err := validatePublicPlacement(placement); err != nil {
-		return nil, err
+		return &placement, err
 	}
 	return &placement, nil
 }

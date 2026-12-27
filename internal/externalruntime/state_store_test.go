@@ -144,7 +144,7 @@ func testPersistentAllocator(PlacementIntent) (PublicPlacement, error) {
 	return PublicPlacement{
 		Region:            "eu-north",
 		RelayProviderID:   "cncnet-private",
-		RelayAllocationID: "0198c2c3-4d5e-7f60-8123-456789abcdef",
+		RelayAllocationID: uniqueRelayPlacement().RelayAllocationID,
 		RelayEndpoint:     "192.0.2.10:50001",
 		PolicyVersion:     "cncnet-private-lab-v1",
 		Allocator:         fixtureAllocatorIdentity(),

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"log/slog"
@@ -54,7 +55,7 @@ func startNativeRelayHarness(t *testing.T) nativeRelayHarness {
 	service := externalruntime.NewServiceWithPlacementAllocator(newRelayAllocator(config))
 	service.SetRelayAdmitter(native.admitter())
 	service.SetRelayReleaser(native.releaser())
-	go native.serve(connection, relayv1.DefaultDatagramLimit)
+	go native.serve(connection)
 
 	return nativeRelayHarness{service: service, native: native, endpoint: connection.LocalAddr().(*net.UDPAddr)}
 }
@@ -208,17 +209,32 @@ func TestNativeRelayStopsCarryingAFinishedSession(t *testing.T) {
 	if _, err := harness.service.Report(a.lease, a.id, "fail-a", externalruntime.LifecycleReportRequest{ReportID: "fail-a", Kind: "failed"}); err != nil {
 		t.Fatal(err)
 	}
+	harness.service.DeliverReleases(context.Background(), time.Now())
 	if state := harness.native.service.State(); state != relay.Empty {
 		t.Fatalf("draining relay is %s after its last session ended, want Empty", state)
 	}
-	harness.native.mu.RLock()
-	left := len(harness.native.endpoints)
-	harness.native.mu.RUnlock()
-	if left != 0 {
-		t.Fatalf("%d allocations still have learned client addresses", left)
-	}
 	release := externalruntime.RelayRelease{SessionID: sessionID, RelayAllocationID: allocationID, ReleasedAt: time.Now()}
-	if err := harness.native.releaser()(release); err != nil {
+	if err := harness.native.releaser()(context.Background(), release); err != nil {
 		t.Fatalf("second release = %v, want success", err)
+	}
+}
+
+// A release names a session and an allocation. If an allocation id is ever
+// used twice, the first session's release must not close the second's.
+func TestNativeRelayReleasesOnlyTheSessionsOwnAllocation(t *testing.T) {
+	native := startNativeRelayHarness(t).native
+	admission := externalruntime.RelayAdmission{SessionID: "new", RelayAllocationID: "0198c2c3-4d5e-7f60-8123-456789abcdef", ClientID: "0198c2c3-4d5e-7f61-8123-456789abcdef", TransportKey: make([]byte, relayv1.TransportKeyBytes), AdmittedAt: time.Now()}
+	if err := native.admitter()(admission); err != nil {
+		t.Fatal(err)
+	}
+	if err := native.releaser()(context.Background(), externalruntime.RelayRelease{SessionID: "old", RelayAllocationID: admission.RelayAllocationID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, held := native.service.Table(); len(held) != 1 {
+		t.Fatal("the old session's release closed the new session's allocation")
+	}
+	admission.SessionID = "third"
+	if err := native.admitter()(admission); err == nil {
+		t.Fatal("a session was admitted to another session's allocation")
 	}
 }

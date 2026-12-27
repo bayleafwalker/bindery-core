@@ -31,6 +31,13 @@ func main() {
 		return
 	}
 	config := relay.Config{DatagramLimit: envInt("BINDERY_RELAY_DATAGRAM_LIMIT", relayv1.DefaultDatagramLimit), PacketsPerSecond: envInt("BINDERY_RELAY_PACKETS_PER_SECOND", 1000), BytesPerSecond: envInt("BINDERY_RELAY_BYTES_PER_SECOND", 1<<20)}
+	if os.Getenv("BINDERY_RELAY_CONTROL_ADDR") != "" {
+		if err := runFleetRelay(config, logger); err != nil {
+			logger.Error("fleet relay stopped", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	service := relay.New(config)
 	if err := service.Start(); err != nil {
 		logger.Error("relay start failed", "error", err)
@@ -59,7 +66,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer connection.Close()
-	go serveAdmin(service, os.Getenv("BINDERY_RELAY_ADMIN_ADDR"))
+	go serveAdmin(service, os.Getenv("BINDERY_RELAY_ADMIN_ADDR"), true)
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -100,7 +107,9 @@ func main() {
 	}
 }
 
-func serveAdmin(service *relay.Relay, address string) {
+// serveAdmin is unauthenticated. A fleet relay is drained over its control
+// channel or by SIGTERM, so it does not offer /drain here.
+func serveAdmin(service *relay.Relay, address string, drainable bool) {
 	if address == "" {
 		address = ":9090"
 	}
@@ -113,14 +122,17 @@ func serveAdmin(service *relay.Relay, address string) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("/drain", func(w http.ResponseWriter, _ *http.Request) {
-		_ = service.BeginDrain()
-		w.WriteHeader(http.StatusAccepted)
-	})
+	if drainable {
+		mux.HandleFunc("/drain", func(w http.ResponseWriter, _ *http.Request) {
+			_ = service.BeginDrain()
+			w.WriteHeader(http.StatusAccepted)
+		})
+	}
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		metrics := service.Metrics()
+		_, _, allocations := service.Table()
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		_, _ = fmt.Fprintf(w, "bindery_relay_packets_forwarded %d\nbindery_relay_bytes_forwarded %d\nbindery_relay_packets_dropped %d\nbindery_relay_accepting_capacity %d\n", metrics.PacketsForwarded, metrics.BytesForwarded, metrics.PacketsDropped, boolMetric(service.State() == relay.Accepting))
+		_, _ = fmt.Fprintf(w, "bindery_relay_packets_forwarded %d\nbindery_relay_bytes_forwarded %d\nbindery_relay_packets_dropped %d\nbindery_relay_accepting_capacity %d\nbindery_relay_allocations %d\n", metrics.PacketsForwarded, metrics.BytesForwarded, metrics.PacketsDropped, boolMetric(service.State() == relay.Accepting), len(allocations))
 	})
 	_ = http.ListenAndServe(address, mux)
 }

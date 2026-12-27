@@ -88,6 +88,9 @@ process boundary requires an authenticated, encrypted admin channel first.
 This gate did not remove it, and ERM-503's scale-out and drain work will want
 that topology.
 
+Since 2026-12-27 that channel exists and `bindery-udp-relay` can serve a fleet;
+see [`relay-fleet.md`](relay-fleet.md). The in-process relay stays the default.
+
 ## Consequence for PUB-06
 
 PUB-06 ("define retention and data-license policy before accepting unrelated

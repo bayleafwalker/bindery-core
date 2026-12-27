@@ -9,7 +9,7 @@ import (
 func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *testing.T) {
 	provider := fixtureRelayPlacement().RelayProviderID
 	service := NewServiceWithPlacementAllocator(func(PlacementIntent) (PublicPlacement, error) {
-		return *fixtureRelayPlacement(), nil
+		return uniqueRelayPlacement(), nil
 	})
 	host := mustIdentity(t, service, "relay-loss-host")
 	newSession := func(name string) CreateSessionResponse {
@@ -58,7 +58,7 @@ func TestFailSessionsWithLostRelayFailsOnlyAdmittedSessionsOnThatProvider(t *tes
 
 func TestFailSessionsWithLostRelayNamesTheRelayAfterALongOutage(t *testing.T) {
 	service := NewServiceWithPlacementAllocator(func(PlacementIntent) (PublicPlacement, error) {
-		return *fixtureRelayPlacement(), nil
+		return uniqueRelayPlacement(), nil
 	})
 	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
 	service.clock = func() time.Time { return now }

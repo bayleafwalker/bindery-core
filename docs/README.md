@@ -39,6 +39,7 @@ Notable areas:
 
 Start here:
 - Evidence, reconciliation, and gates: [`architecture/evidence-and-gates.md`](architecture/evidence-and-gates.md)
+- Several relays behind one control plane: [`architecture/relay-fleet.md`](architecture/relay-fleet.md)
 - The one demonstrated end-to-end result and its limits:
   [`assessments/2026-08-25-ra2-vertical-slice.md`](assessments/2026-08-25-ra2-vertical-slice.md)
 - What survived a runtime nobody here controls, and what leaked:

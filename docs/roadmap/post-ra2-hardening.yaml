@@ -174,7 +174,8 @@ relay_seam_note: >-
   sha256 verifier, so the key can reach the relay only during the enrollment
   call. A separate relay process needs an authenticated, encrypted admin
   channel before the same seam can span it, and ERM-503's scale-out and drain
-  work needs that channel first.
+  work needs that channel first. As of 2026-12-27 it exists: see
+  docs/architecture/relay-fleet.md.
 
 conformance_producer_note: >-
   As of 2026-08-26 one capture proof runs outside the broker's process.

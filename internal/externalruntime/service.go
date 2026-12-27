@@ -84,8 +84,10 @@ type Service struct {
 
 	// Release bookkeeping is deliberately not in the snapshot. Losing it costs
 	// a repeated release, which the seam allows; persisting it could lose one.
-	releaseQueued   map[string]struct{}     // by session id
-	pendingReleases map[string]RelayRelease // by relay allocation id
+	releaseQueued   map[string]struct{} // by session id
+	pendingReleases map[releaseKey]*pendingRelease
+	releaseWake     chan struct{}
+	releaseDelivery sync.Mutex // one delivery pass at a time; never held with mu
 }
 
 func NewService() *Service {
@@ -114,7 +116,8 @@ func NewServiceWithPlacementAllocator(allocator PlacementAllocator) *Service {
 		enrollmentIdempotency: make(map[string]enrollmentCreateReplay),
 		evidenceIdempotency:   make(map[string]evidenceCreateReplay),
 		releaseQueued:         make(map[string]struct{}),
-		pendingReleases:       make(map[string]RelayRelease),
+		pendingReleases:       make(map[releaseKey]*pendingRelease),
+		releaseWake:           make(chan struct{}, 1),
 	}
 }
 
@@ -203,21 +206,18 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 	if err := validateSessionRequest(req); err != nil {
 		return CreateSessionResponse{}, err
 	}
+	// The allocator may have to ask relays, so it runs without the lock: a relay
+	// that does not answer must not hold up anyone's heartbeat. What was checked
+	// before it is checked again after.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	accountID, err := s.authenticateAccountLocked(accountToken)
-	if err != nil {
-		return CreateSessionResponse{}, err
-	}
-	hash := requestHash(req)
-	replayKey := accountID + ":" + idempotencyKey
-	if replay, ok := s.sessionIdempotency[replayKey]; ok {
-		if replay.RequestHash != hash {
-			return CreateSessionResponse{}, domainError("IDEMPOTENCY_CONFLICT", "idempotency key was reused with a different request")
+	_, replayed, err := s.sessionReplayLocked(accountToken, idempotencyKey, req)
+	s.mu.Unlock()
+	if err != nil || replayed != nil {
+		if replayed == nil {
+			replayed = &CreateSessionResponse{}
 		}
-		return CreateSessionResponse{PublicSession: clonePublicSession(replay.Public), ExpiresAt: replay.ExpiresAt}, nil
+		return *replayed, err
 	}
-	before := s.snapshotLocked()
 	now := s.now()
 	sessionID, err := newUUIDv7(now)
 	if err != nil {
@@ -228,9 +228,30 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 		return CreateSessionResponse{}, fmt.Errorf("create execution id: %w", err)
 	}
 	placement, err := resolvePlacement(s.placementAllocator, req.Placement, sessionID, now)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if placement != nil && s.allocationUsedLocked(placement.RelayAllocationID) {
+		// Two sessions on one allocation would share a relay table entry, and
+		// the first to end would close it under the other. It is the other
+		// session's, so it is not released here either.
+		return CreateSessionResponse{}, domainError("PLACEMENT_INVALID", "relay allocation id was already used")
+	}
 	if err != nil {
+		s.abandonPlacementLocked(placement, now)
 		return CreateSessionResponse{}, err
 	}
+	accountID, replayed, err := s.sessionReplayLocked(accountToken, idempotencyKey, req)
+	if err != nil || replayed != nil {
+		s.abandonPlacementLocked(placement, now) // the same request came twice at once, or the identity was suspended
+		if replayed == nil {
+			replayed = &CreateSessionResponse{}
+		}
+		return *replayed, err
+	}
+	hash, replayKey := requestHash(req), accountID+":"+idempotencyKey
+	before := s.snapshotLocked()
+	now = s.now()
 	join, joinVerifier, err := newCredential()
 	if err != nil {
 		s.abandonPlacementLocked(placement, now)
@@ -276,6 +297,23 @@ func (s *Service) CreateSession(accountToken, idempotencyKey string, req CreateS
 		return CreateSessionResponse{}, err
 	}
 	return response, nil
+}
+
+// sessionReplayLocked authenticates a creation request and returns the answer
+// already given to it, if there is one.
+func (s *Service) sessionReplayLocked(accountToken, idempotencyKey string, req CreateSessionRequest) (accountID string, replayed *CreateSessionResponse, err error) {
+	accountID, err = s.authenticateAccountLocked(accountToken)
+	if err != nil {
+		return "", nil, err
+	}
+	replay, ok := s.sessionIdempotency[accountID+":"+idempotencyKey]
+	if !ok {
+		return accountID, nil, nil
+	}
+	if replay.RequestHash != requestHash(req) {
+		return "", nil, domainError("IDEMPOTENCY_CONFLICT", "idempotency key was reused with a different request")
+	}
+	return accountID, &CreateSessionResponse{PublicSession: clonePublicSession(replay.Public), ExpiresAt: replay.ExpiresAt}, nil
 }
 
 func (s *Service) GetSession(sessionID string) (PublicSession, error) {
@@ -456,54 +494,23 @@ func (s *Service) Enroll(accountToken, sessionJoinCredential, sessionID, idempot
 		return EnrollmentCreateResponse{}, domainError("CAPTURE_INVALID", "an enrollment that declines its capture stream cannot name a capture method")
 	}
 
+	// As in CreateSession, the relay is asked without the lock, between two runs
+	// of the same checks.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.convergeAndPersistLocked(s.now()); err != nil {
-		return EnrollmentCreateResponse{}, err
+	session, _, replayed, err := s.admissibleLocked(accountToken, sessionJoinCredential, sessionID, req)
+	var placement *PublicPlacement
+	if err == nil && replayed == nil && s.relayAdmitter != nil && session.Placement != nil {
+		copied := *session.Placement
+		placement = &copied
 	}
-	accountID, err := s.authenticateAccountLocked(accountToken)
+	admitter := s.relayAdmitter
+	s.mu.Unlock()
 	if err != nil {
 		return EnrollmentCreateResponse{}, err
 	}
-	session, ok := s.sessions[sessionID]
-	if !ok {
-		return EnrollmentCreateResponse{}, domainError("SESSION_NOT_FOUND", "session was not found")
+	if replayed != nil {
+		return *replayed, nil
 	}
-	if session.Phase != SessionCreated && session.Phase != SessionAdmitting && session.Phase != SessionReady {
-		return EnrollmentCreateResponse{}, domainError("SESSION_NOT_ADMITTING", "session phase does not accept enrollments")
-	}
-	if !verifyCredential(sessionJoinCredential, session.joinVerifier) {
-		return EnrollmentCreateResponse{}, domainError("JOIN_CREDENTIAL_INVALID", "session join credential is invalid or expired")
-	}
-	if req.Adapter.ID != session.Compatibility.AdapterID || req.Adapter.Version != session.Compatibility.AdapterVersion || !session.Compatibility.admitsGameHash(req.Compatibility.GameHash) || req.Compatibility.ModHash != session.Compatibility.ModHash || req.Compatibility.MapHash != session.Compatibility.MapHash {
-		return EnrollmentCreateResponse{}, domainError("COMPATIBILITY_MISMATCH", "client adapter, mod, or map does not match the session")
-	}
-	players, observers := 0, 0
-	for _, enrollment := range session.enrollments {
-		if enrollment.Phase == EnrollmentDeparted || enrollment.Phase == EnrollmentLost || enrollment.Phase == EnrollmentExpired {
-			continue
-		}
-		if enrollment.ClientClass == ClientPlayer {
-			players++
-		} else {
-			observers++
-		}
-	}
-	if req.ClientClass == ClientPlayer && players >= session.ParticipantPolicy.MaximumPlayers {
-		return EnrollmentCreateResponse{}, domainError("PLAYER_CAPACITY_EXCEEDED", "session has reached its player limit")
-	}
-	if req.ClientClass == ClientObserver && observers >= session.ParticipantPolicy.MaximumObservers {
-		return EnrollmentCreateResponse{}, domainError("OBSERVER_CAPACITY_EXCEEDED", "session has reached its observer limit")
-	}
-	hash := requestHash(req)
-	replayKey := sessionID + ":" + accountID + ":" + req.ClientInstanceID
-	if replay, ok := s.enrollmentIdempotency[replayKey]; ok {
-		if replay.RequestHash != hash {
-			return EnrollmentCreateResponse{}, domainError("IDEMPOTENCY_CONFLICT", "enrollment key was reused with a different request")
-		}
-		return EnrollmentCreateResponse{PublicEnrollment: replay.Public, ExpiresAt: replay.ExpiresAt, CaptureStreamOffers: append([]CaptureStreamOffer(nil), replay.Offers...)}, nil
-	}
-	before := s.snapshotLocked()
 	now := s.now()
 	clientID, err := newUUIDv7(now)
 	if err != nil {
@@ -520,9 +527,32 @@ func (s *Service) Enroll(accountToken, sessionJoinCredential, sessionID, idempot
 	// Admit before the enrollment is recorded. The transport key exists only
 	// on this path, so a failure here must fail the enrollment rather than
 	// hand back a lease for a relay that will drop the client's packets.
-	if err := s.admitToRelayLocked(session, clientID, req.ClientClass, transport, now); err != nil {
+	if placement != nil {
+		if err := admitToRelay(admitter, *placement, clientID, req.ClientClass, transport, now); err != nil {
+			return EnrollmentCreateResponse{}, err
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, accountID, replayed, err := s.admissibleLocked(accountToken, sessionJoinCredential, sessionID, req)
+	if placement != nil && err != nil {
+		// The session may have ended and been released while the relay was asked,
+		// and the admission then opened its allocation again.
+		if current := s.sessions[sessionID]; current != nil && current.Phase.terminal() {
+			s.abandonPlacementLocked(placement, now)
+		}
+	}
+	if err != nil {
 		return EnrollmentCreateResponse{}, err
 	}
+	if replayed != nil {
+		return *replayed, nil
+	}
+	hash := requestHash(req)
+	replayKey := sessionID + ":" + accountID + ":" + req.ClientInstanceID
+	before := s.snapshotLocked()
+	now = s.now()
 	public := PublicEnrollment{ClientID: clientID, AccountID: accountID, ClientClass: req.ClientClass, Phase: EnrollmentRegistered, AdapterID: req.Adapter.ID, AdapterVersion: req.Adapter.Version, GameHash: req.Compatibility.GameHash, EnrolledAt: now, Controller: cloneController(req.Controller)}
 	enrollment := &enrollmentRecord{PublicEnrollment: public, sessionID: sessionID, clientInstanceID: req.ClientInstanceID, leaseVerifier: leaseVerifier, transportVerifier: transportVerifier, expiresAt: now.Add(2 * time.Minute), reportIDs: make(map[string]string), requestHash: hash}
 	session.enrollments[clientID] = enrollment
@@ -550,14 +580,62 @@ func (s *Service) Enroll(accountToken, sessionJoinCredential, sessionID, idempot
 	return response, nil
 }
 
-// admitToRelayLocked hands one enrolled client to the relay named by its
-// session's placement. A session with no placement has no relay to admit to,
-// and a service with no admitter is either a test or a deployment whose relay
-// is configured out of band; neither is an error here.
-func (s *Service) admitToRelayLocked(session *sessionRecord, clientID string, class ClientClass, transportCredential string, now time.Time) error {
-	if s.relayAdmitter == nil || session.Placement == nil {
-		return nil
+// admissibleLocked decides whether a client may enroll now. It returns the
+// session it would join, or the answer this request was already given.
+func (s *Service) admissibleLocked(accountToken, sessionJoinCredential, sessionID string, req EnrollmentRequest) (*sessionRecord, string, *EnrollmentCreateResponse, error) {
+	if err := s.convergeAndPersistLocked(s.now()); err != nil {
+		return nil, "", nil, err
 	}
+	accountID, err := s.authenticateAccountLocked(accountToken)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	session, ok := s.sessions[sessionID]
+	if !ok {
+		return nil, "", nil, domainError("SESSION_NOT_FOUND", "session was not found")
+	}
+	if session.Phase != SessionCreated && session.Phase != SessionAdmitting && session.Phase != SessionReady {
+		return nil, "", nil, domainError("SESSION_NOT_ADMITTING", "session phase does not accept enrollments")
+	}
+	if !verifyCredential(sessionJoinCredential, session.joinVerifier) {
+		return nil, "", nil, domainError("JOIN_CREDENTIAL_INVALID", "session join credential is invalid or expired")
+	}
+	if req.Adapter.ID != session.Compatibility.AdapterID || req.Adapter.Version != session.Compatibility.AdapterVersion || !session.Compatibility.admitsGameHash(req.Compatibility.GameHash) || req.Compatibility.ModHash != session.Compatibility.ModHash || req.Compatibility.MapHash != session.Compatibility.MapHash {
+		return nil, "", nil, domainError("COMPATIBILITY_MISMATCH", "client adapter, mod, or map does not match the session")
+	}
+	players, observers := 0, 0
+	for _, enrollment := range session.enrollments {
+		if enrollment.Phase == EnrollmentDeparted || enrollment.Phase == EnrollmentLost || enrollment.Phase == EnrollmentExpired {
+			continue
+		}
+		if enrollment.ClientClass == ClientPlayer {
+			players++
+		} else {
+			observers++
+		}
+	}
+	if req.ClientClass == ClientPlayer && players >= session.ParticipantPolicy.MaximumPlayers {
+		return nil, "", nil, domainError("PLAYER_CAPACITY_EXCEEDED", "session has reached its player limit")
+	}
+	if req.ClientClass == ClientObserver && observers >= session.ParticipantPolicy.MaximumObservers {
+		return nil, "", nil, domainError("OBSERVER_CAPACITY_EXCEEDED", "session has reached its observer limit")
+	}
+	hash := requestHash(req)
+	replayKey := sessionID + ":" + accountID + ":" + req.ClientInstanceID
+	if replay, ok := s.enrollmentIdempotency[replayKey]; ok {
+		if replay.RequestHash != hash {
+			return nil, "", nil, domainError("IDEMPOTENCY_CONFLICT", "enrollment key was reused with a different request")
+		}
+		return nil, "", &EnrollmentCreateResponse{PublicEnrollment: replay.Public, ExpiresAt: replay.ExpiresAt, CaptureStreamOffers: append([]CaptureStreamOffer(nil), replay.Offers...)}, nil
+	}
+	return session, accountID, nil, nil
+}
+
+// admitToRelay hands one enrolling client to the relay named by its session's
+// placement. A session with no placement has no relay to admit to, and a
+// service with no admitter is either a test or a deployment whose relay is
+// configured out of band; the caller skips both.
+func admitToRelay(admitter RelayAdmitter, placement PublicPlacement, clientID string, class ClientClass, transportCredential string, now time.Time) error {
 	// The credential presented on the wire is base64url text, but the relay
 	// codec signs with the 32 raw bytes behind it. Decode rather than hash:
 	// both sides must arrive at the same key.
@@ -566,15 +644,16 @@ func (s *Service) admitToRelayLocked(session *sessionRecord, clientID string, cl
 		return fmt.Errorf("decode transport credential: %w", err)
 	}
 	admission := RelayAdmission{
-		SessionID:         session.SessionID,
-		PlacementID:       session.Placement.PlacementID,
-		RelayAllocationID: session.Placement.RelayAllocationID,
+		SessionID:         placement.SessionID,
+		PlacementID:       placement.PlacementID,
+		RelayAllocationID: placement.RelayAllocationID,
+		RelayEndpoint:     placement.RelayEndpoint,
 		ClientID:          clientID,
 		ClientClass:       class,
 		TransportKey:      key,
 		AdmittedAt:        now,
 	}
-	if err := s.relayAdmitter(admission); err != nil {
+	if err := admitter(admission); err != nil {
 		return domainError("RELAY_ADMISSION_FAILED", "the session relay would not admit this client")
 	}
 	return nil
@@ -660,7 +739,6 @@ func (s *Service) Converge(now time.Time) error {
 func (s *Service) convergeAndPersistLocked(now time.Time) error {
 	before := s.snapshotLocked()
 	if !s.convergeLocked(now) {
-		s.releaseRelaysLocked(now) // retries what a relay refused earlier
 		return nil
 	}
 	return s.commitLocked(before)
@@ -687,7 +765,11 @@ func (s *Service) convergeLocked(now time.Time) bool {
 				transitionEnrollment(enrollment, from, enrollment.Phase, "lease-converger", "client-lease-expired", now)
 				changed = true
 			}
-			if enrollment.ClientClass == ClientPlayer && session.Phase == SessionRunning {
+			// A player who never reported ready took a place and no part. Its
+			// lapse gives the place back; the match it never joined goes on
+			// for as long as it has the ready players it requires.
+			idle := (from == EnrollmentIssued || from == EnrollmentRegistered) && readyPlayers(session) >= session.ParticipantPolicy.RequiredPlayers
+			if enrollment.ClientClass == ClientPlayer && session.Phase == SessionRunning && !idle {
 				transitionSession(session, SessionFailed, "lease-converger", "required-player-lease-expired", now)
 				changed = true
 			}

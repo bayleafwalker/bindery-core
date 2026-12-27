@@ -38,7 +38,7 @@ func TestChoosePlacementUsesHardRegionLatencyAndStableCapacityTieBreaks(t *testi
 }
 
 func TestChoosePlacementRejectsMissingOrOverLimitProbe(t *testing.T) {
-	_, err := ChoosePlacement(PlacementRequest{AllowedRegions: []string{"eu-north"}, ParticipantIDs: []string{"player-a"}, LatencyP95MS: 10}, []Candidate{{ProviderID: "native", RelayID: "relay-a", Region: "eu-north", State: Accepting, ParticipantRTTMS: map[string]int{"player-a": 11}}})
+	_, err := ChoosePlacement(PlacementRequest{AllowedRegions: []string{"eu-north"}, ParticipantIDs: []string{"player-a"}, LatencyP95MS: 10}, []Candidate{{ProviderID: "native", RelayID: "relay-a", Region: "eu-north", State: Accepting, RemainingPacketRate: 1, ParticipantRTTMS: map[string]int{"player-a": 11}}})
 	if !errors.Is(err, ErrNoRelayCapacity) {
 		t.Fatalf("error = %v", err)
 	}
@@ -100,14 +100,15 @@ func TestDecisionRecordsWhyEachCandidateWasExcluded(t *testing.T) {
 	request := PlacementRequest{AllowedRegions: []string{"eu-north"}, ParticipantIDs: []string{"player-a"}, LatencyP95MS: 50}
 	rtt := func(ms int) map[string]int { return map[string]int{"player-a": ms} }
 	candidates := []Candidate{
-		{RelayID: "chosen", Region: "eu-north", State: Accepting, ParticipantRTTMS: rtt(10)},
-		{RelayID: "eligible", Region: "eu-north", State: Accepting, ParticipantRTTMS: rtt(50)},
+		{RelayID: "chosen", Region: "eu-north", State: Accepting, RemainingPacketRate: 1, ParticipantRTTMS: rtt(10)},
+		{RelayID: "eligible", Region: "eu-north", State: Accepting, RemainingPacketRate: 1, ParticipantRTTMS: rtt(50)},
 		{RelayID: "draining", Region: "eu-north", State: Draining, ParticipantRTTMS: rtt(1)},
 		{RelayID: "elsewhere", Region: "us-east", State: Accepting, ParticipantRTTMS: rtt(1)},
-		{RelayID: "unprobed", Region: "eu-north", State: Accepting},
-		{RelayID: "slow", Region: "eu-north", State: Accepting, ParticipantRTTMS: rtt(51)},
+		{RelayID: "full", Region: "eu-north", State: Accepting, ParticipantRTTMS: rtt(1)},
+		{RelayID: "unprobed", Region: "eu-north", State: Accepting, RemainingPacketRate: 1},
+		{RelayID: "slow", Region: "eu-north", State: Accepting, RemainingPacketRate: 1, ParticipantRTTMS: rtt(51)},
 	}
-	want := []Exclusion{"", "", ExcludedNotAccepting, ExcludedRegion, ExcludedRTTMissing, ExcludedRTTOverLimit}
+	want := []Exclusion{"", "", ExcludedNotAccepting, ExcludedRegion, ExcludedNoCapacity, ExcludedRTTMissing, ExcludedRTTOverLimit}
 	check := func(decision Decision, candidates []Candidate, want []Exclusion) {
 		t.Helper()
 		if len(decision.Inputs) != len(candidates) {
@@ -212,5 +213,52 @@ func TestAnyDecisionReplaysFromItsOwnRecord(t *testing.T) {
 	}
 	if chosen < 100 || refused < 100 {
 		t.Fatalf("generator is lopsided: %d chosen, %d refused", chosen, refused)
+	}
+}
+
+func TestChoosePlacementWithoutParticipantsRanksByCapacity(t *testing.T) {
+	decision, err := ChoosePlacement(PlacementRequest{AllowedRegions: []string{"eu-north"}, LatencyP95MS: 10}, []Candidate{
+		{RelayID: "a", Region: "eu-north", State: Accepting, RemainingPacketRate: 1},
+		{RelayID: "b", Region: "eu-north", State: Accepting, RemainingPacketRate: 2},
+	})
+	if err != nil || decision.RelayID != "b" {
+		t.Fatalf("relay = %q, err = %v", decision.RelayID, err)
+	}
+}
+
+func TestDecisionRecordsOnlyItsParticipantsAndIsBounded(t *testing.T) {
+	request := PlacementRequest{AllowedRegions: []string{"eu-north"}, ParticipantIDs: []string{"player-a"}}
+	candidate := Candidate{RelayID: "a", Region: "eu-north", State: Accepting, RemainingPacketRate: 1, ParticipantRTTMS: map[string]int{"player-a": 5, "somebody-else": 7}}
+	decision, err := ChoosePlacement(request, []Candidate{candidate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decision.Inputs[0].ParticipantRTTMS; len(got) != 1 || got["player-a"] != 5 {
+		t.Fatalf("recorded probes = %v", got)
+	}
+	many := make([]string, maxPlacementNames+1)
+	for name, large := range map[string]PlacementRequest{
+		"regions":      {AllowedRegions: many, ParticipantIDs: request.ParticipantIDs},
+		"participants": {AllowedRegions: request.AllowedRegions, ParticipantIDs: many},
+		"long name":    {AllowedRegions: []string{strings.Repeat("r", maxPlacementNameBytes+1)}},
+	} {
+		if refused, err := ChoosePlacement(large, []Candidate{candidate}); !errors.Is(err, ErrPlacementTooLarge) || !reflect.DeepEqual(refused, Decision{}) {
+			t.Errorf("%s: err = %v, record = %+v", name, err, refused)
+		}
+	}
+	if _, err := ChoosePlacement(request, make([]Candidate, MaxPlacementCandidates+1)); !errors.Is(err, ErrPlacementTooLarge) {
+		t.Errorf("candidates: err = %v", err)
+	}
+}
+
+func TestAnOldRecordDoesNotClaimItsCandidatesWereEligible(t *testing.T) {
+	var old Decision
+	if err := json.Unmarshal([]byte(`{"policy_version":"latency-capacity-v1","relay_id":"a","inputs":[{"relay_id":"a","state":"Accepting"},{"relay_id":"b","state":"Draining"}]}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range old.Inputs {
+		if input.Exclusion != ExclusionNotRecorded {
+			t.Fatalf("%s exclusion = %q", input.RelayID, input.Exclusion)
+		}
 	}
 }
